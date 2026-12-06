@@ -1,4 +1,4 @@
-FROM python:3.11-bookworm
+FROM python:3.11-trixie
 
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core nodejs libcairo2 mesa-va-drivers intel-media-va-driver libva-drm2 && rm -rf /var/lib/apt/lists/*
 
