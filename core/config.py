@@ -16,6 +16,8 @@ DEFAULTS = {
     "FFMPEG_LOGLEVEL": "warning",
     "VIDEO_PRESET": "fast",
     "VIDEO_CRF": "",
+    "VIDEO_ENCODER": "libx264",
+    "VAAPI_DEVICE": "/dev/dri/renderD128",
     "FFMPEG_THREADS": "1",
     "X264_THREADS": "4",
     "AUDIO_BITRATE": "192k",

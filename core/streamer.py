@@ -26,6 +26,7 @@ class ChannelStream:
                  hls_time: int = 6, hls_list_size: int = 10, loglevel: str = "warning",
                  loop: bool = True, channel_mgr=None,
                  video_preset: str = "fast", crf: str = "",
+                 encoder: str = "libx264", vaapi_device: str = "/dev/dri/renderD128",
                  ffmpeg_threads: str = "1", x264_threads: str = "4",
                  audio_bitrate: str = "192k", show_next: bool = False,
                  branding_logo_path: str = ""):
@@ -41,6 +42,8 @@ class ChannelStream:
         self.channel_mgr = channel_mgr
         self.video_preset = video_preset
         self.crf = crf
+        self.encoder = encoder
+        self.vaapi_device = vaapi_device
         self.ffmpeg_threads = ffmpeg_threads
         self.x264_threads = x264_threads
         self.audio_bitrate = audio_bitrate
@@ -116,10 +119,12 @@ class ChannelStream:
         """
         font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
         font_bold = font
+        hw_upload = self.encoder == "h264_vaapi"
+        pix_fmt = "nv12" if hw_upload else "yuv420p"
         base_vf = (
             "scale=1920:1080:force_original_aspect_ratio=decrease,"
             "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,"
-            "format=yuv420p"
+            f"format={pix_fmt}"
         )
         # YouTube content uses a faster preset to reduce CPU load
         preset = "veryfast" if is_youtube else self.video_preset
@@ -195,12 +200,16 @@ class ChannelStream:
         if use_wm:
             wm_scale = "scale=80:-1,format=rgba,colorchannelmixer=aa=0.6"
 
+        hwup = ",hwupload" if hw_upload else ""
+
         cmd = [
             "ffmpeg", "-y",
             "-threads", self.ffmpeg_threads,
             "-loglevel", self.loglevel,
-            "-re",
         ]
+        if hw_upload:
+            cmd.extend(["-vaapi_device", self.vaapi_device])
+        cmd.append("-re")
         if seek_seconds > 0:
             cmd.extend(["-ss", f"{seek_seconds:.3f}"])
         cmd.extend(["-i", filepath])
@@ -212,7 +221,7 @@ class ChannelStream:
                 f"[2:v]{wm_scale}[wm];"
                 f"[0:v]{vf}[main];"
                 f"[main][poster]overlay=55:50[wp];"
-                f"[wp][wm]overlay=W-w-20:H-h-20:shortest=1"
+                f"[wp][wm]overlay=W-w-20:H-h-20:shortest=1{hwup}"
             )
             cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
         elif use_poster:
@@ -220,7 +229,7 @@ class ChannelStream:
             fc = (
                 f"[1:v]scale=200:300[poster];"
                 f"[0:v]{vf}[main];"
-                f"[main][poster]overlay=55:50"
+                f"[main][poster]overlay=55:50{hwup}"
             )
             cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
         elif use_wm:
@@ -228,18 +237,28 @@ class ChannelStream:
             fc = (
                 f"[1:v]{wm_scale}[wm];"
                 f"[0:v]{vf}[main];"
-                f"[main][wm]overlay=W-w-20:H-h-20:shortest=1"
+                f"[main][wm]overlay=W-w-20:H-h-20:shortest=1{hwup}"
             )
             cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
         else:
-            cmd.extend(["-map", "0:v:0", "-map", "0:a:0", "-vf", vf])
+            cmd.extend(["-map", "0:v:0", "-map", "0:a:0", "-vf", vf + hwup])
+
+        # Video encoder selection: libx264 (CPU) or hardware (VAAPI/QSV/NVENC).
+        # For hardware encoders VIDEO_CRF doubles as the QP/quality value.
+        q = self.crf or "23"
+        if self.encoder == "h264_vaapi":
+            vcodec = ["-c:v", "h264_vaapi", "-global_quality", q, "-profile:v", "high"]
+        elif self.encoder == "h264_qsv":
+            vcodec = ["-c:v", "h264_qsv", "-preset", preset, "-global_quality", q, "-profile:v", "high"]
+        elif self.encoder == "h264_nvenc":
+            vcodec = ["-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", q, "-profile:v", "high"]
+        else:
+            vcodec = ["-c:v", "libx264", "-x264-params", f"threads={self.x264_threads}",
+                      "-preset", preset, "-profile:v", "high"]
 
         cmd.extend([
             "-r", "30",
-            "-c:v", "libx264",
-            "-x264-params", f"threads={self.x264_threads}",
-            "-preset", preset,
-            "-profile:v", "high",
+            *vcodec,
             "-force_key_frames", f"expr:gte(t,n_forced*{self.hls_time})",
             "-c:a", "aac",
             "-b:a", self.audio_bitrate,
@@ -249,7 +268,7 @@ class ChannelStream:
             "-f", "mpegts",
             "pipe:1",
         ])
-        if self.crf:
+        if self.crf and self.encoder == "libx264":
             idx = cmd.index("-profile:v")
             cmd.insert(idx, self.crf)
             cmd.insert(idx, "-crf")
@@ -607,6 +626,8 @@ class StreamerManager:
             channel_mgr=channel_mgr,
             video_preset=self._get("VIDEO_PRESET", "veryfast"),
             crf=self._get("VIDEO_CRF", ""),
+            encoder=self._get("VIDEO_ENCODER", "libx264"),
+            vaapi_device=self._get("VAAPI_DEVICE", "/dev/dri/renderD128"),
             ffmpeg_threads=self._get("FFMPEG_THREADS", "1"),
             x264_threads=self._get("X264_THREADS", "4"),
             audio_bitrate=self._get("AUDIO_BITRATE", "192k"),
