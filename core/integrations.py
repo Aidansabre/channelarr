@@ -14,7 +14,13 @@ _TIMEOUT = 10
 
 
 def _jf_headers(api_key: str) -> dict:
-    return {"X-MediaBrowser-Token": api_key, "Content-Type": "application/json"}
+    # Jellyfin <=10 accepts X-MediaBrowser-Token; Jellyfin 12 (Kestrel) only
+    # honors the full Authorization header — send both for compatibility.
+    return {
+        "X-MediaBrowser-Token": api_key,
+        "Authorization": f'MediaBrowser Token="{api_key}"',
+        "Content-Type": "application/json",
+    }
 
 
 def test_jellyfin(url: str, api_key: str) -> dict:
