@@ -294,10 +294,17 @@ class ChannelStream:
         elif use_wm:
             cmd.extend(["-loop", "1", "-i", self.branding_logo_path])
             if use_gpu_chain:
+                # radeonsi VPE rejects per-pixel premultiplied-alpha blends,
+                # so overlay_vaapi with an RGBA watermark always fails (-22)
+                # on this driver. Hybrid instead: GPU decode + scale/pad, one
+                # hwdownload, CPU overlay of just the small logo region,
+                # hwupload back to VRAM for the hardware encode. Costs a few
+                # % CPU per stream instead of the full software chain's ~77%.
                 fc = (
-                    f"[1:v]{wm_scale},hwupload=extra_hw_frames=16[wm];"
-                    f"[0:v]{vf}[main];"
-                    f"[main][wm]overlay_vaapi=x=W-w-20:y=H-h-20"
+                    f"[1:v]{wm_scale}[wm];"
+                    f"[0:v]{vf},hwdownload,format=nv12[main];"
+                    f"[main][wm]overlay=W-w-20:H-h-20:shortest=1,"
+                    f"format=nv12,hwupload=extra_hw_frames=16"
                 )
             else:
                 fc = (
