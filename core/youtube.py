@@ -332,13 +332,52 @@ def _ffprobe_duration(path: str) -> float:
         return 0.0
 
 
+# In-flight download registry: the cache worker and the streamer's prefetch
+# can both request the same video concurrently (the worker tick can outlive
+# schedule changes). Two yt-dlp processes on one dest path collide on the
+# .part/.temp renames and can corrupt the file — duplicate callers join the
+# first download instead of starting their own.
+_inflight_lock = threading.Lock()
+_inflight = {}  # yt_id -> (threading.Event, bool result)
+
+
 def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str | None = None,
                 expected_duration: float = 0.0) -> bool:
     """Download a YouTube video to a specific path. Returns True on success.
 
-    expected_duration: when > 0, the finished file is validated against it;
-    truncated downloads (a known failure mode that makes streams skip
-    through the schedule at speed) are deleted and recorded as failures.
+    Concurrent calls for the same yt_id join the in-flight download.
+    """
+    key = yt_id or dest_path
+    with _inflight_lock:
+        entry = _inflight.get(key)
+        if entry is not None:
+            event, _ = entry
+            joiner = True
+        else:
+            event = threading.Event()
+            _inflight[key] = (event, False)
+            joiner = False
+    if joiner:
+        logging.info("[YT] Download already in flight for %s — joining it", key)
+        event.wait(timeout=1800)
+        return os.path.isfile(dest_path)
+    try:
+        ok = _yt_download_once(url, dest_path, resolution, yt_id, expected_duration)
+        with _inflight_lock:
+            _inflight[key] = (event, ok)
+        return ok
+    finally:
+        event.set()
+        with _inflight_lock:
+            _inflight.pop(key, None)
+
+
+def _yt_download_once(url: str, dest_path: str, resolution: str, yt_id: str | None,
+                      expected_duration: float) -> bool:
+    """Actual download implementation. expected_duration: when > 0, the
+    finished file is validated against it; truncated downloads (a known
+    failure mode that makes streams skip through the schedule at speed)
+    are deleted and recorded as failures.
     """
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     fmt = (
