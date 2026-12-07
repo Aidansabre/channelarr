@@ -301,6 +301,25 @@ def _start_from_schedule(channel_id):
     return ok, "Started" if ok else "Already running"
 
 
+def _segment_purged(hls_dir: str, segment: str) -> bool:
+    """True if the requested segment number is below the current playlist's
+    MEDIA-SEQUENCE, i.e. already deleted from the rolling window. Telling
+    players "gone" (410) instead of "not found" (404) makes AVPlayer-class
+    clients resync to the live edge instead of retry-storming the old
+    sequence number."""
+    digits = "".join(c for c in segment if c.isdigit())
+    if not digits:
+        return False
+    try:
+        with open(os.path.join(hls_dir, "stream.m3u8")) as f:
+            for line in f:
+                if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+                    return int(digits) < int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 @router.get("/live/{channel_id}/stream.m3u8")
 def hls_playlist(channel_id: str):
     hls_base = get_setting("HLS_OUTPUT_PATH", "/app/data/hls")
@@ -314,7 +333,7 @@ def hls_playlist(channel_id: str):
 
     if need_start:
         lock = _get_boot_lock(channel_id)
-        if not lock.acquire(timeout=95):
+        if not lock.acquire(timeout=250):
             raise HTTPException(status_code=503)
         try:
             stream_status = shared_state.streamer_mgr.get_status(channel_id)
@@ -325,16 +344,36 @@ def hls_playlist(channel_id: str):
                     logging.warning("[HLS] Auto-start failed for %s: %s", channel_id, msg)
                     raise HTTPException(status_code=404)
             _wait_start = time.time()
-            deadline = _wait_start + 90
+            deadline = _wait_start + 240
             while time.time() < deadline:
                 if os.path.isfile(playlist):
                     break
                 time.sleep(0.3)
             else:
                 record_sample(channel_id, "playlist_cold_wait_ms", (time.time() - _wait_start) * 1000)
-                record_event(channel_id, "playlist_wait_timeout", {"waited_s": 90})
+                record_event(channel_id, "playlist_wait_timeout", {"waited_s": 240})
                 logging.error("[HLS] Timed out waiting for playlist: %s", channel_id)
                 raise HTTPException(status_code=503)
+            # Wait for the cold-start priming burst to fill the buffer window
+            # before serving: a first playlist with a single segment is what
+            # lets players catch the live edge and stall ~30s in. Serve
+            # whatever exists once the deadline passes (priming disabled or
+            # failed — better than a hard error).
+            try:
+                preroll = int(float(get_setting("PREROLL_SECONDS", "48") or "0"))
+                hls_time = max(1, int(float(get_setting("HLS_TIME", "6") or "6")))
+            except ValueError:
+                preroll, hls_time = 48, 6
+            target = max(2, min(10, preroll // hls_time)) if preroll > 0 else 2
+            while time.time() < deadline:
+                try:
+                    have = sum(1 for f in os.listdir(hls_dir)
+                               if f.endswith(".ts") and not f.endswith(".tmp"))
+                except OSError:
+                    have = 0
+                if have >= target:
+                    break
+                time.sleep(0.3)
             record_sample(channel_id, "playlist_cold_wait_ms", (time.time() - _wait_start) * 1000)
         finally:
             lock.release()
@@ -365,6 +404,12 @@ def hls_segment(channel_id: str, segment: str):
     hls_dir = os.path.join(hls_base, channel_id)
     seg_path = os.path.join(hls_dir, segment)
     if not os.path.isfile(seg_path):
+        # With -hls_flags temp_file, only finalized segments carry the .ts
+        # name, so a present file is always complete. A missing one is
+        # either still being written under .tmp (404 → player retries) or
+        # purged from the rolling window (410 → player resyncs).
+        if _segment_purged(hls_dir, segment):
+            raise HTTPException(status_code=410)
         raise HTTPException(status_code=404)
     shared_state.streamer_mgr.touch(channel_id)
     return FileResponse(seg_path, media_type="video/mp2t")

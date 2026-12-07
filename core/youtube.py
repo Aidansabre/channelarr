@@ -289,8 +289,57 @@ def yt_browse(url: str) -> list[dict]:
         return []
 
 
-def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str | None = None) -> bool:
-    """Download a YouTube video to a specific path. Returns True on success."""
+def yt_get_stream_url(url: str, resolution: str = "1080") -> str | None:
+    """Resolve a direct single-file CDN URL for a YouTube video (no download).
+
+    Used for remote-seed cold start: ffmpeg can -ss into this URL via HTTP
+    Range requests and start playback seconds before the full file has
+    downloaded. Progressive (single-file) formats are preferred so one URL
+    carries both video and audio.
+    """
+    fmt = (
+        f"b[height<={resolution}][vcodec^=avc1]"
+        f"/b[height<={resolution}][ext=mp4]"
+        f"/b[height<={resolution}]"
+        f"/b"
+    )
+    try:
+        result = _run_ytdlp(["--no-playlist", "-g", "-f", fmt, url], timeout=30)
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("http"):
+                    return line
+            logging.warning("[YT] No stream URL in -g output for %s", url)
+            return None
+        err = result.stderr[-300:] if result.stderr else "Unknown error"
+        logging.warning("[YT] Stream URL resolve failed for %s: %s", url, err)
+    except Exception as e:
+        logging.warning("[YT] Stream URL resolve error for %s: %s", url, e)
+    return None
+
+
+def _ffprobe_duration(path: str) -> float:
+    """Duration of a media file in seconds (0.0 on failure)."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30,
+        )
+        return float(result.stdout.strip())
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return 0.0
+
+
+def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str | None = None,
+                expected_duration: float = 0.0) -> bool:
+    """Download a YouTube video to a specific path. Returns True on success.
+
+    expected_duration: when > 0, the finished file is validated against it;
+    truncated downloads (a known failure mode that makes streams skip
+    through the schedule at speed) are deleted and recorded as failures.
+    """
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     fmt = (
         f"bestvideo[height<={resolution}][vcodec^=avc1]+bestaudio[ext=m4a]"
@@ -311,6 +360,17 @@ def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str |
         logging.info("[YT] Downloading %s -> %s", url, dest_path)
         result = _run_ytdlp(args, timeout=1200)
         if result.returncode == 0:
+            if expected_duration and expected_duration > 0:
+                actual = _ffprobe_duration(dest_path)
+                if actual < expected_duration * 0.9:
+                    logging.error("[YT] Download truncated: %s (%.0fs of %.0fs expected) — deleting",
+                                  dest_path, actual, expected_duration)
+                    try:
+                        os.remove(dest_path)
+                    except OSError:
+                        pass
+                    _record_yt_failure(yt_id or "")
+                    return False
             logging.info("[YT] Download complete: %s", dest_path)
             _record_yt_success(yt_id or "")
             return True
@@ -333,19 +393,25 @@ def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str |
 
 _worker_started = False
 _channel_mgr = None
+_session_active = None
 
 
-def start_yt_cache_worker(channel_mgr, interval: int = 60):
-    """Start a background thread that keeps YouTube videos pre-cached.
+def start_yt_cache_worker(channel_mgr, interval: int = 60, session_active=None):
+    """Start a background thread that keeps YouTube videos cached.
 
-    For each channel with YouTube content, ensures the current + next 2
-    YouTube entries are downloaded. Cleans up entries that have already played.
+    In "ondemand" mode (default) only channels with an active stream session
+    are serviced — current + next 2 entries — and unneeded files are kept
+    for a grace period before deletion, so an idle server downloads nothing.
+    In "precache" mode every YouTube channel is kept warm 24/7 (legacy).
+
+    session_active: callable(channel_id) -> bool, supplied by the web app.
     """
-    global _worker_started, _channel_mgr
+    global _worker_started, _channel_mgr, _session_active
     if _worker_started:
         return
     _worker_started = True
     _channel_mgr = channel_mgr
+    _session_active = session_active
     t = threading.Thread(target=_cache_worker_loop, args=(interval,), daemon=True)
     t.start()
     logging.info("[YT] Cache worker started (interval=%ds)", interval)
@@ -369,9 +435,16 @@ def _cache_worker_loop(interval: int):
 
 def _cache_worker_tick():
     from core.channels import find_schedule_position
+    from core.config import get_setting
 
     if not _channel_mgr:
         return
+
+    mode = (get_setting("YT_CACHE_MODE", "ondemand") or "ondemand").strip().lower()
+    try:
+        grace_s = float(get_setting("YT_CACHE_GRACE_HOURS", "48") or "48") * 3600
+    except ValueError:
+        grace_s = 48 * 3600
 
     channels = _channel_mgr.list_channels()
     needed_ids = set()
@@ -389,6 +462,17 @@ def _cache_worker_tick():
         has_yt = any(e.get("type") == "youtube" for e in schedule)
         if not has_yt:
             continue
+
+        # On-demand mode: only service channels someone is actually watching.
+        # (Skipped channels' files are protected from cleanup by the grace
+        # period below instead of by needed_ids.)
+        if mode == "ondemand" and _session_active is not None:
+            try:
+                active = bool(_session_active(ch.get("id", "")))
+            except Exception:
+                active = True
+            if not active:
+                continue
 
         # Find current position
         idx, _ = find_schedule_position(ch)
@@ -415,7 +499,8 @@ def _cache_worker_tick():
                         logging.info("[YT] Cache worker: skipping %s (in failure cooldown)", yt_id)
                     else:
                         logging.info("[YT] Cache worker: downloading %s", yt_id)
-                        ok = yt_download(entry.get("url", ""), path, yt_id=yt_id)
+                        ok = yt_download(entry.get("url", ""), path, yt_id=yt_id,
+                                         expected_duration=entry.get("duration", 0) or 0)
                         if ok:
                             consecutive_failures = 0
                         else:
@@ -438,14 +523,25 @@ def _cache_worker_tick():
         return
     cache = _cache_dir()
     if os.path.isdir(cache):
+        now = time.time()
         for f in os.listdir(cache):
             if not f.endswith(".mp4"):
                 continue
             yt_id = f.replace(".mp4", "")
-            if yt_id not in needed_ids:
-                fp = os.path.join(cache, f)
+            if yt_id in needed_ids:
+                continue
+            fp = os.path.join(cache, f)
+            # On-demand mode: keep recently-downloaded files for the grace
+            # period so a viewer returning tomorrow reuses today's tail
+            # instead of re-downloading it.
+            if mode == "ondemand":
                 try:
-                    os.remove(fp)
-                    logging.info("[YT] Cache worker: cleaned up %s (no longer needed)", yt_id)
+                    if now - os.path.getmtime(fp) < grace_s:
+                        continue
                 except OSError:
-                    pass
+                    continue
+            try:
+                os.remove(fp)
+                logging.info("[YT] Cache worker: cleaned up %s (no longer needed)", yt_id)
+            except OSError:
+                pass

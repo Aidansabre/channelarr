@@ -29,7 +29,9 @@ class ChannelStream:
                  encoder: str = "libx264", vaapi_device: str = "/dev/dri/renderD128",
                  ffmpeg_threads: str = "1", x264_threads: str = "4",
                  audio_bitrate: str = "192k", show_next: bool = False,
-                 branding_logo_path: str = ""):
+                 branding_logo_path: str = "",
+                 preroll_seconds: float = 48.0, remote_seed: bool = True,
+                 gpu_filters: bool = True):
         self.channel_id = channel_id
         self.schedule = schedule
         self.start_index = start_index
@@ -49,6 +51,11 @@ class ChannelStream:
         self.audio_bitrate = audio_bitrate
         self.show_next = show_next
         self.branding_logo_path = branding_logo_path
+        self.preroll_seconds = preroll_seconds
+        self.remote_seed = remote_seed
+        self.gpu_filters = gpu_filters
+        # Flipped off for the session if the GPU filter chain fails at runtime.
+        self._gpu_chain_ok = True
 
         self._enc_proc = None
         self._hls_proc = None
@@ -73,7 +80,7 @@ class ChannelStream:
     def start(self):
         os.makedirs(self.hls_dir, exist_ok=True)
         for f in os.listdir(self.hls_dir):
-            if f.endswith(".ts") or f.endswith(".m3u8"):
+            if f.endswith(".ts") or f.endswith(".m3u8") or f.endswith(".tmp"):
                 os.remove(os.path.join(self.hls_dir, f))
 
         self._stop_event.clear()
@@ -111,25 +118,39 @@ class ChannelStream:
                            seek_seconds: float = 0.0,
                            is_bump: bool = False, bump_duration: float = 0.0,
                            next_title: str = "", next_poster: str = "",
-                           is_youtube: bool = False) -> list:
+                           is_youtube: bool = False, realtime: bool = True,
+                           duration_limit: float = 0.0, remote: bool = False) -> list:
         """Build FFmpeg command to encode a single file to MPEG-TS on stdout.
 
         seek_seconds: if > 0, seek into the file before encoding (for schedule catch-up).
         ts_offset: chains PTS timestamps across files for seamless HLS.
+        realtime: False drops -re so the encode bursts as fast as possible
+            (used by the cold-start priming burst).
+        duration_limit: if > 0, encode at most this many seconds (-t).
+        remote: input is a remote URL; add HTTP reconnect resilience.
         """
         font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
         font_bold = font
         hw_upload = self.encoder == "h264_vaapi"
         pix_fmt = "nv12" if hw_upload else "yuv420p"
-        base_vf = (
-            "scale=1920:1080:force_original_aspect_ratio=decrease,"
-            "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,"
-            f"format={pix_fmt}"
-        )
+        use_poster = bool(is_bump and next_title and next_poster and os.path.isfile(next_poster))
+        # Full-GPU chain: hardware decode with frames staying in VRAM, plus
+        # GPU scale/pad. Plain content entries only — bumps use
+        # drawtext/drawbox (CPU-only filters) and poster overlays keep the
+        # software path. self._gpu_chain_ok flips off at runtime on failure.
+        use_gpu_chain = (hw_upload and self.gpu_filters and self._gpu_chain_ok
+                         and not is_bump and not use_poster)
+        if use_gpu_chain:
+            base_vf = ("scale_vaapi=w=1920:h=1080:force_original_aspect_ratio=decrease,"
+                       "pad_vaapi=w=1920:h=1080:x=(ow-iw)/2:(oh-ih)/2")
+        else:
+            base_vf = (
+                "scale=1920:1080:force_original_aspect_ratio=decrease,"
+                "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,"
+                f"format={pix_fmt}"
+            )
         # YouTube content uses a faster preset to reduce CPU load
         preset = "veryfast" if is_youtube else self.video_preset
-
-        use_poster = bool(is_bump and next_title and next_poster and os.path.isfile(next_poster))
 
         if is_bump and bump_duration > 0:
             dur = f"{bump_duration:.2f}"
@@ -197,10 +218,13 @@ class ChannelStream:
 
         use_wm = self.branding_logo_path and os.path.isfile(self.branding_logo_path)
         wm_chain = ""
+        wm_scale = ""
         if use_wm:
+            # Tiny (80px) logo: the alpha fade stays on the CPU even in the
+            # GPU chain — negligible cost — and only the overlay is uploaded.
             wm_scale = "scale=80:-1,format=rgba,colorchannelmixer=aa=0.6"
 
-        hwup = ",hwupload" if hw_upload else ""
+        hwup = ",hwupload" if (hw_upload and not use_gpu_chain) else ""
 
         cmd = [
             "ffmpeg", "-y",
@@ -209,7 +233,18 @@ class ChannelStream:
         ]
         if hw_upload:
             cmd.extend(["-vaapi_device", self.vaapi_device])
-        cmd.append("-re")
+        if use_gpu_chain:
+            cmd.extend(["-hwaccel", "vaapi",
+                        "-hwaccel_device", self.vaapi_device,
+                        "-hwaccel_output_format", "vaapi"])
+        if remote:
+            # Resilient HTTP reads for CDN remote-seed input: retry stalled
+            # connections instead of dying (URL expiry is handled by the
+            # caller's supervisor).
+            cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1",
+                        "-reconnect_delay_max", "5"])
+        if realtime:
+            cmd.append("-re")
         if seek_seconds > 0:
             cmd.extend(["-ss", f"{seek_seconds:.3f}"])
         cmd.extend(["-i", filepath])
@@ -234,11 +269,18 @@ class ChannelStream:
             cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
         elif use_wm:
             cmd.extend(["-loop", "1", "-i", self.branding_logo_path])
-            fc = (
-                f"[1:v]{wm_scale}[wm];"
-                f"[0:v]{vf}[main];"
-                f"[main][wm]overlay=W-w-20:H-h-20:shortest=1{hwup}"
-            )
+            if use_gpu_chain:
+                fc = (
+                    f"[1:v]{wm_scale},hwupload=extra_hw_frames=16[wm];"
+                    f"[0:v]{vf}[main];"
+                    f"[main][wm]overlay_vaapi=x=W-w-20:y=H-h-20"
+                )
+            else:
+                fc = (
+                    f"[1:v]{wm_scale}[wm];"
+                    f"[0:v]{vf}[main];"
+                    f"[main][wm]overlay=W-w-20:H-h-20:shortest=1{hwup}"
+                )
             cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
         else:
             cmd.extend(["-map", "0:v:0", "-map", "0:a:0", "-vf", vf + hwup])
@@ -265,6 +307,10 @@ class ChannelStream:
             "-ac", "2",
             "-ar", "48000",
             "-output_ts_offset", f"{ts_offset:.3f}",
+        ])
+        if duration_limit > 0:
+            cmd.extend(["-t", f"{duration_limit:.3f}"])
+        cmd.extend([
             "-f", "mpegts",
             "pipe:1",
         ])
@@ -286,14 +332,16 @@ class ChannelStream:
             "-f", "hls",
             "-hls_time", str(self.hls_time),
             "-hls_list_size", str(self.hls_list_size),
-            "-hls_flags", "delete_segments+omit_endlist",
+            # temp_file: segments are written as <name>.tmp and renamed once
+            # finalized, so the HTTP layer can never serve a partial segment
+            # (a partial segment served → player rejects → re-fetch storm).
+            "-hls_flags", "delete_segments+omit_endlist+temp_file",
             "-hls_segment_filename", segment_pattern,
             playlist,
         ]
 
     def _prefetch_yt(self, schedule: list, current_idx: int, lookahead: int = 2):
         """Start background downloads for the next N YouTube entries."""
-        from core.youtube import yt_download
         for offset in range(1, lookahead + 1):
             next_idx = current_idx + offset
             if next_idx >= len(schedule):
@@ -309,21 +357,32 @@ class ChannelStream:
                 continue
             if os.path.isfile(entry["path"]):
                 continue
-            event = threading.Event()
-            self._yt_downloads[yt_id] = event
-
-            def _dl(e=entry, ev=event, vid=yt_id):
-                ok = yt_download(e.get("url", ""), e["path"])
-                if not ok:
-                    self._yt_failures.add(vid)
-                ev.set()
-
-            threading.Thread(target=_dl, daemon=True).start()
+            self._start_yt_download(entry)
             logging.info("[YT] Pre-fetching %s", yt_id)
+
+    def _start_yt_download(self, entry: dict):
+        """Kick off a background download for a YouTube entry (idempotent)."""
+        from core.youtube import yt_download
+        yt_id = entry.get("yt_id", "")
+        path = entry["path"]
+        if not yt_id or os.path.isfile(path):
+            return
+        if yt_id in self._yt_downloads or yt_id in self._yt_failures:
+            return
+        event = threading.Event()
+        self._yt_downloads[yt_id] = event
+
+        def _dl(e=entry, ev=event, vid=yt_id):
+            ok = yt_download(e.get("url", ""), e["path"], yt_id=vid,
+                             expected_duration=e.get("duration", 0) or 0)
+            if not ok:
+                self._yt_failures.add(vid)
+            ev.set()
+
+        threading.Thread(target=_dl, daemon=True).start()
 
     def _ensure_yt_ready(self, entry: dict, timeout: float = 900) -> bool:
         """Wait for a YouTube video to be downloaded. Returns True if ready."""
-        from core.youtube import yt_download
         yt_id = entry.get("yt_id", "")
         path = entry["path"]
 
@@ -332,23 +391,79 @@ class ChannelStream:
         if yt_id in self._yt_failures:
             return False
 
-        # Start download if not already in progress
-        if yt_id not in self._yt_downloads:
-            event = threading.Event()
-            self._yt_downloads[yt_id] = event
-
-            def _dl():
-                ok = yt_download(entry.get("url", ""), path)
-                if not ok:
-                    self._yt_failures.add(yt_id)
-                event.set()
-
-            threading.Thread(target=_dl, daemon=True).start()
+        self._start_yt_download(entry)
 
         event = self._yt_downloads.get(yt_id)
         if event:
             event.wait(timeout=timeout)
         return os.path.isfile(path)
+
+    def _encode_chunk(self, input_path: str, ts_offset: float, seek: float,
+                      realtime: bool = True, duration_limit: float = 0.0,
+                      remote: bool = False, is_youtube: bool = False,
+                      is_bump: bool = False, bump_duration: float = 0.0,
+                      next_title: str = "", next_poster: str = ""):
+        """Spawn one encoder process and pump its MPEG-TS stdout into the
+        HLS segmenter's stdin. Returns (returncode, wall_elapsed_seconds).
+
+        If the GPU filter chain fails within its first seconds, retries once
+        with the software chain and disables the GPU chain for the rest of
+        this session (runtime fallback for driver/filter incompatibility).
+        """
+        attempts = 0
+        while True:
+            attempts += 1
+            cmd = self._build_encoder_cmd(
+                input_path, ts_offset, seek_seconds=seek,
+                is_bump=is_bump, bump_duration=bump_duration,
+                next_title=next_title, next_poster=next_poster,
+                is_youtube=is_youtube, realtime=realtime,
+                duration_limit=duration_limit, remote=remote,
+            )
+            gpu_used = (self.encoder == "h264_vaapi" and self.gpu_filters
+                        and self._gpu_chain_ok and not is_bump and not next_title)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self._enc_proc = proc
+            started = time.time()
+            try:
+                while not self._stop_event.is_set():
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    try:
+                        self._hls_proc.stdin.write(chunk)
+                    except (BrokenPipeError, OSError):
+                        logging.error("[STREAM] HLS pipe broke for %s", self.channel_id)
+                        self._stop_event.set()
+                        break
+                proc.stdout.close()
+                proc.wait()
+                rc = proc.returncode
+                elapsed = time.time() - started
+                err = ""
+                if rc != 0:
+                    try:
+                        err = proc.stderr.read().decode("utf-8", errors="replace")[-500:]
+                    except Exception:
+                        pass
+            finally:
+                self._enc_proc = None
+                try:
+                    if proc.stderr:
+                        proc.stderr.close()
+                except Exception:
+                    pass
+            if rc != 0 and not self._stop_event.is_set():
+                if gpu_used and elapsed < 5 and attempts == 1:
+                    logging.warning(
+                        "[STREAM] GPU filter chain failed instantly for %s (%s) — "
+                        "falling back to software chain for this session",
+                        self.channel_id, err)
+                    self._gpu_chain_ok = False
+                    continue
+                logging.error("[STREAM] Encoder exited %d for [%s]: %s",
+                              rc, self._current_title, err)
+            return rc, elapsed
 
     def _run_loop(self):
         try:
@@ -384,20 +499,42 @@ class ChannelStream:
                 is_youtube = entry.get("type") == "youtube"
                 self._current_title = entry.get("title", os.path.basename(filepath))
                 seek = self.start_seek if is_first_file else 0.0
+                is_first = is_first_file
+                is_first_file = False
+                entry_start_seek = seek
 
-                # YouTube: pre-fetch upcoming and wait for current
+                # YouTube: pre-fetch upcoming and make current available
+                input_path = filepath
+                remote = False
                 if is_youtube:
                     self._prefetch_yt(schedule, i)
-                    if not self._ensure_yt_ready(entry):
-                        logging.warning("[STREAM] Skipping YouTube item %s — download failed",
-                                        entry.get("yt_id", ""))
-                        is_first_file = False
-                        continue
+                    if not os.path.isfile(filepath):
+                        # Start the download immediately (don't wait for the worker tick)
+                        self._start_yt_download(entry)
+                        # Cold tune-in with no cached file: try playing straight
+                        # from the CDN (ffmpeg -ss into the resolved URL via
+                        # HTTP Range) instead of making the viewer wait for the
+                        # full download. The download continues in the
+                        # background and serves the NEXT transition.
+                        if self.remote_seed and is_first:
+                            from core.youtube import yt_get_stream_url
+                            cdn_url = yt_get_stream_url(entry.get("url", ""))
+                            if cdn_url:
+                                input_path = cdn_url
+                                remote = True
+                                logging.info("[STREAM] Remote-seeding [%s] from CDN "
+                                             "(download running in background)",
+                                             self._current_title)
+                        if not remote and not self._ensure_yt_ready(entry):
+                            logging.warning("[STREAM] Skipping YouTube item %s — download failed",
+                                            entry.get("yt_id", ""))
+                            continue
 
-                logging.info("[STREAM] Channel %s [%d/%d] (offset=%.1fs, seek=%.1fs%s%s): %s",
+                logging.info("[STREAM] Channel %s [%d/%d] (offset=%.1fs, seek=%.1fs%s%s%s): %s",
                              self.channel_id, i + 1, len(schedule), ts_offset, seek,
                              ", bump" if is_bump else "",
                              ", yt" if is_youtube else "",
+                             ", remote" if remote else "",
                              self._current_title)
 
                 bump_duration = 0.0
@@ -413,74 +550,94 @@ class ChannelStream:
                             next_title = read_nfo_title(next_content["path"])
                             next_poster = find_poster(next_content["path"]) or ""
 
-                enc_cmd = self._build_encoder_cmd(
-                    filepath, ts_offset,
-                    seek_seconds=seek,
-                    is_bump=is_bump,
-                    bump_duration=bump_duration,
-                    next_title=next_title,
-                    next_poster=next_poster,
-                    is_youtube=is_youtube,
-                )
-                file_start = time.time()
-                is_first_file = False
-
                 try:
-                    self._enc_proc = subprocess.Popen(
-                        enc_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    )
-                    while not self._stop_event.is_set():
-                        chunk = self._enc_proc.stdout.read(65536)
-                        if not chunk:
-                            break
-                        try:
-                            self._hls_proc.stdin.write(chunk)
-                        except (BrokenPipeError, OSError):
-                            logging.error("[STREAM] HLS pipe broke for %s", self.channel_id)
-                            self._stop_event.set()
-                            break
+                    # ── Cold-start priming ──
+                    # Burst-encode the first PREROLL_SECONDS of the entry
+                    # (no -re) so the player's first playlist already carries
+                    # a full buffer window. With -re pacing the buffer never
+                    # grows, so players catch the live edge ~30s in and stall.
+                    primed = 0.0
+                    if is_first and self.preroll_seconds > 0 and not is_bump \
+                            and not self._stop_event.is_set():
+                        dur = entry.get("duration", 0) or 0
+                        avail = (dur - seek) if dur > 0 else self.preroll_seconds + 1
+                        prime_len = min(self.preroll_seconds,
+                                        max(0.0, avail - self.hls_time))
+                        if prime_len >= self.hls_time:
+                            rc, elapsed = self._encode_chunk(
+                                input_path, ts_offset, seek,
+                                realtime=False, duration_limit=prime_len,
+                                remote=remote, is_youtube=is_youtube,
+                            )
+                            if rc == 0 and not self._stop_event.is_set():
+                                primed = prime_len
+                                ts_offset += primed
+                                seek += primed
+                                logging.info("[STREAM] Primed %.1fs for %s in %.1fs",
+                                             prime_len, self.channel_id, elapsed)
+                            else:
+                                logging.warning("[STREAM] Priming failed (rc=%s) for %s",
+                                                rc, self.channel_id)
 
-                    self._enc_proc.stdout.close()
-                    self._enc_proc.wait()
-                    rc = self._enc_proc.returncode
-                    file_elapsed = time.time() - file_start
-                    if rc != 0 and not self._stop_event.is_set():
-                        err = self._enc_proc.stderr.read().decode("utf-8", errors="replace")[-500:]
-                        logging.error("[STREAM] Encoder exited %d for [%s]: %s",
-                                      rc, self._current_title, err)
-                    else:
-                        ts_offset += file_elapsed
-                        logging.info("[STREAM] Finished [%s] in %.1fs, next offset=%.1fs",
-                                     self._current_title, file_elapsed, ts_offset)
-                        # -re paces the encoder's input read to realtime, so
-                        # a file that took longer than its own duration to
-                        # encode means the encoder fell behind under CPU
-                        # contention — same signal ContinuousRelaySource
-                        # tracks, just derived from wall-clock instead of a
-                        # -progress read since -re already gives us realtime
-                        # pacing for free.
-                        expected = (bump_duration if is_bump
-                                   else max(0.0, entry.get("duration", 0) - seek))
-                        if expected > 0 and file_elapsed > 0:
-                            from core.diagnostics import record_sample
-                            record_sample(self.channel_id, "encode_speed_ratio",
-                                         expected / file_elapsed)
-                        # Clean up YouTube file after successful encoding
-                        if is_youtube:
-                            yt_id = entry.get("yt_id", "")
-                            try:
-                                if os.path.isfile(filepath):
-                                    os.remove(filepath)
-                                    logging.info("[YT] Cleaned up after playback: %s", yt_id)
-                            except OSError as e:
-                                logging.warning("[YT] Cleanup failed for %s: %s", yt_id, e)
-                            self._yt_downloads.pop(yt_id, None)
-                    if self._enc_proc and self._enc_proc.stderr:
-                        self._enc_proc.stderr.close()
+                    # ── Main encode (realtime paced) ──
+                    rc, elapsed = self._encode_chunk(
+                        input_path, ts_offset, seek,
+                        realtime=True, remote=remote, is_youtube=is_youtube,
+                        is_bump=is_bump, bump_duration=bump_duration,
+                        next_title=next_title, next_poster=next_poster,
+                    )
+                    ts_offset += elapsed
+
+                    if remote and rc != 0 and not self._stop_event.is_set():
+                        # Remote read died early (URL expiry / network):
+                        # resume from the local file once it is ready.
+                        remaining = (entry.get("duration", 0) or 0) - seek - elapsed
+                        if remaining > self.hls_time and self._ensure_yt_ready(entry):
+                            logging.info("[STREAM] Remote seed died after %.1fs — "
+                                         "resuming [%s] from local file",
+                                         elapsed, self._current_title)
+                            input_path = filepath
+                            remote = False
+                            rc, elapsed2 = self._encode_chunk(
+                                filepath, ts_offset, seek + elapsed,
+                                realtime=True, is_youtube=is_youtube,
+                            )
+                            elapsed += elapsed2
+                            ts_offset += elapsed2
                 except Exception as e:
                     logging.error("[STREAM] Encoder failed for %s: %s", self._current_title, e)
-                finally:
-                    self._enc_proc = None
+                    continue
+
+                if rc == 0 or self._stop_event.is_set():
+                    file_elapsed = primed + elapsed
+                    logging.info("[STREAM] Finished [%s] in %.1fs, next offset=%.1fs",
+                                 self._current_title, file_elapsed, ts_offset)
+                    # -re paces the encoder's input read to realtime, so
+                    # a file that took longer than its own duration to
+                    # encode means the encoder fell behind under CPU
+                    # contention — same signal ContinuousRelaySource
+                    # tracks, just derived from wall-clock instead of a
+                    # -progress read since -re already gives us realtime
+                    # pacing for free.
+                    expected = (bump_duration if is_bump
+                                else max(0.0, entry.get("duration", 0) - entry_start_seek))
+                    if expected > 0 and file_elapsed > 0:
+                        from core.diagnostics import record_sample
+                        record_sample(self.channel_id, "encode_speed_ratio",
+                                     expected / file_elapsed)
+                    # Clean up YouTube file after successful encoding.
+                    # Skipped when remote-seeded: the local file may still
+                    # be downloading — the cache worker's grace period
+                    # handles it.
+                    if is_youtube and not remote:
+                        yt_id = entry.get("yt_id", "")
+                        try:
+                            if os.path.isfile(filepath):
+                                os.remove(filepath)
+                                logging.info("[YT] Cleaned up after playback: %s", yt_id)
+                        except OSError as e:
+                            logging.warning("[YT] Cleanup failed for %s: %s", yt_id, e)
+                        self._yt_downloads.pop(yt_id, None)
 
             # Close HLS pipe
             if self._hls_proc and self._hls_proc.stdin:
@@ -541,11 +698,12 @@ class ChannelStream:
         logging.info("[STREAM] Stopped channel %s", self.channel_id)
 
     def _clean_hls_dir(self):
-        """Remove all .ts, .m3u8, and concat.txt files from this channel's HLS dir."""
+        """Remove all .ts, .m3u8, .tmp and concat.txt files from this channel's HLS dir."""
         if not os.path.isdir(self.hls_dir):
             return
         for f in os.listdir(self.hls_dir):
-            if f.endswith(".ts") or f.endswith(".m3u8") or f == "concat.txt":
+            if (f.endswith(".ts") or f.endswith(".m3u8")
+                    or f.endswith(".tmp") or f == "concat.txt"):
                 try:
                     os.remove(os.path.join(self.hls_dir, f))
                 except OSError:
@@ -633,6 +791,9 @@ class StreamerManager:
             audio_bitrate=self._get("AUDIO_BITRATE", "192k"),
             show_next=show_next,
             branding_logo_path=branding_logo_path,
+            preroll_seconds=float(self._get("PREROLL_SECONDS", "48") or 0),
+            remote_seed=self._get("YT_REMOTE_SEED", "true").lower() != "false",
+            gpu_filters=self._get("GPU_FILTERS", "true").lower() != "false",
         )
         stream.start()
         self._streams[channel_id] = stream

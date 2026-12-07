@@ -21,6 +21,23 @@ DEFAULTS = {
     "FFMPEG_THREADS": "1",
     "X264_THREADS": "4",
     "AUDIO_BITRATE": "192k",
+    # Cold-start priming: burst-encode this many seconds (no -re) before the
+    # first playlist is served, so players start with a full buffer window.
+    # 0 disables priming.
+    "PREROLL_SECONDS": "48",
+    # YouTube cache mode: "ondemand" only caches channels with an active
+    # stream session; "precache" is the legacy 24/7 behaviour.
+    "YT_CACHE_MODE": "ondemand",
+    # Grace period (hours) before cache files no longer needed are deleted
+    # (ondemand mode only) — avoids re-downloads when viewing resumes.
+    "YT_CACHE_GRACE_HOURS": "48",
+    # Cold-start playback straight from the YouTube CDN URL when the cached
+    # file is missing (ffmpeg -ss over HTTP Range), download runs in parallel.
+    "YT_REMOTE_SEED": "true",
+    # Full VAAPI GPU filter chain (hw decode + scale_vaapi/pad_vaapi/
+    # overlay_vaapi) when VIDEO_ENCODER=h264_vaapi. Auto-falls back to the
+    # software chain at runtime if the GPU chain fails.
+    "GPU_FILTERS": "true",
     "YT_CACHE_PATH": "/yt_cache",
     "BASE_URL": "http://localhost:5045",
     "LOG_FILE": "/app/logs/channelarr.log",

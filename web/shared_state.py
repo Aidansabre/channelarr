@@ -41,6 +41,23 @@ SETTINGS_SCHEMA = {
         "fields": {
             "HLS_TIME": {"label": "HLS Segment Duration (s)", "type": "text", "placeholder": "6"},
             "HLS_LIST_SIZE": {"label": "HLS Playlist Window", "type": "text", "placeholder": "10"},
+            "PREROLL_SECONDS": {"label": "Cold-Start Priming (s, 0=off)", "type": "text", "placeholder": "48"},
+            "YT_CACHE_MODE": {
+                "label": "YouTube Cache Mode", "type": "select",
+                "options": [
+                    {"value": "ondemand", "label": "On-demand (active viewers only)"},
+                    {"value": "precache", "label": "Pre-cache (legacy, 24/7)"},
+                ],
+            },
+            "YT_CACHE_GRACE_HOURS": {"label": "Cache Grace Period (h)", "type": "text", "placeholder": "48"},
+            "YT_REMOTE_SEED": {
+                "label": "Remote-Seed Cold Start", "type": "select",
+                "options": [{"value": "true", "label": "Enabled"}, {"value": "false", "label": "Disabled"}],
+            },
+            "GPU_FILTERS": {
+                "label": "GPU Filter Chain (VAAPI)", "type": "select",
+                "options": [{"value": "true", "label": "Enabled"}, {"value": "false", "label": "Disabled (CPU filters)"}],
+            },
             "FFMPEG_LOGLEVEL": {
                 "label": "FFmpeg Log Level", "type": "select",
                 "options": [

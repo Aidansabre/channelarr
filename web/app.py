@@ -341,7 +341,13 @@ async def lifespan(app: FastAPI):
 
     # YouTube pre-cache worker (stays as thread — cookie warmup + failure tracking)
     from core.youtube import start_yt_cache_worker
-    start_yt_cache_worker(channel_mgr)
+    start_yt_cache_worker(
+        channel_mgr,
+        session_active=lambda cid: bool(
+            shared_state.streamer_mgr
+            and shared_state.streamer_mgr.get_status(cid).get("running", False)
+        ),
+    )
 
     # Scraper plugin scheduler
     try:
