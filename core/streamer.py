@@ -80,6 +80,10 @@ class ChannelStream:
         return self._last_access
 
     def start(self):
+        if self._thread and self._thread.is_alive():
+            logging.error("[STREAM] start() called on a running stream %s — ignored",
+                          self.channel_id)
+            return
         os.makedirs(self.hls_dir, exist_ok=True)
         for f in os.listdir(self.hls_dir):
             if f.endswith(".ts") or f.endswith(".m3u8") or f.endswith(".tmp"):
@@ -506,14 +510,15 @@ class ChannelStream:
             err = "\n".join(err_tail[-12:])[-500:]
             out_seconds = out_us[0] / 1_000_000.0
             if rc != 0 and not self._stop_event.is_set():
-                # Only blame the GPU chain when stderr actually complains
-                # about filters/VAAPI — an input error (e.g. CDN 403) dying
-                # fast with no output must not disable the GPU chain.
+                # Only blame the GPU chain when the failure is NOT an input
+                # error (a CDN 403 dying fast with no output must not
+                # disable the GPU chain). Zero bytes were pumped, so the
+                # retry itself is always safe — no keyword gate needed.
                 low = err.lower()
-                filter_err = ("vaapi" in low or "filter" in low
-                              or "hwupload" in low)
+                input_err = ("error opening input" in low
+                             or "server returned" in low)
                 if (gpu_used and bytes_written == 0 and elapsed < 5
-                        and attempts == 1 and filter_err):
+                        and attempts == 1 and not input_err):
                     logging.warning(
                         "[STREAM] GPU filter chain failed with no output for %s (%s) — "
                         "falling back to software chain for this session",
@@ -545,6 +550,30 @@ class ChannelStream:
                 hls_cmd, stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             )
+
+            # Drain the segmenter's stderr too: an undrained PIPE eventually
+            # fills (e.g. per-segment non-monotonous DTS warnings on a long
+            # run), blocking the segmenter, then its stdin, then the encoder.
+            def _drain_hls_err(p=self._hls_proc):
+                tail = []
+                try:
+                    if p.stderr is None:
+                        return
+                    for raw in p.stderr:
+                        line = raw.decode("utf-8", errors="replace").rstrip()
+                        if line:
+                            tail.append(line)
+                            if len(tail) > 30:
+                                del tail[:-30]
+                    rc = p.wait()
+                    if rc not in (0, None):
+                        logging.error("[STREAM] HLS segmenter exited %s for %s: %s",
+                                      rc, self.channel_id,
+                                      "\n".join(tail[-8:])[-400:])
+                except Exception:
+                    pass
+
+            threading.Thread(target=_drain_hls_err, daemon=True).start()
 
             ts_offset = 0.0
             is_first_file = True
@@ -658,10 +687,10 @@ class ChannelStream:
                     if remote and not self._stop_event.is_set():
                         # Resume decision from the local file once ready.
                         # Content position comes from ffmpeg's out_time
-                        # (wall clock lies when the CDN stalled). Also treat
-                        # rc==0 with clearly under-delivered content as a
-                        # truncated CDN response, not a genuine video end.
-                        content_pos = seek + (out_s if out_s > 0 else elapsed)
+                        # ONLY: out_s == 0 means nothing was encoded, while
+                        # wall-clock elapsed may include reconnect stalls —
+                        # falling back to it would skip unplayed content.
+                        content_pos = seek + out_s
                         dur = entry.get("duration", 0) or 0
                         remaining = (dur - content_pos) if dur > 0 else 0.0
                         short = (rc != 0) or (dur > 0 and remaining > 2 * self.hls_time)
@@ -811,7 +840,14 @@ class ChannelStream:
                                  "dir owned by a newer stream", self.channel_id)
                     return
         except OSError:
-            pass
+            # Fail closed: without a readable token we cannot prove we own
+            # the dir, and a stale thread wiping a newer stream is the worse
+            # failure. (self._gen empty = stream never started; nothing to
+            # protect, proceed.)
+            if self._gen:
+                logging.info("[STREAM] Skipping HLS cleanup for %s — "
+                             "generation token unreadable", self.channel_id)
+                return
         for f in os.listdir(self.hls_dir):
             if (f.endswith(".ts") or f.endswith(".m3u8")
                     or f.endswith(".tmp") or f == "concat.txt"):

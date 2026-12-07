@@ -101,6 +101,35 @@ def _save_json(data: dict):
         json.dump(data, f, indent=2)
 
 
+def _migrate_settings():
+    """One-time corrections to persisted values later found to be broken.
+
+    YT_REMOTE_SEED defaulted true in an earlier build; the settings UI
+    persists every schema key it renders, so any install that saved
+    settings has "true" in settings.json — and file values outrank
+    DEFAULTS, silently keeping the known-broken remote-seed path (google-
+    video fingerprint-403s ffmpeg CDN reads). Migrate once; a deliberate
+    re-enable after the marker is respected.
+    """
+    try:
+        if not os.path.isfile(SETTINGS_FILE):
+            return
+        data = _load_json()
+        if not isinstance(data, dict) or "_yt_seed_migrated" in data:
+            return
+        if str(data.get("YT_REMOTE_SEED", "")).strip().lower() == "true":
+            data["YT_REMOTE_SEED"] = "false"
+            logging.warning("Migrated persisted YT_REMOTE_SEED=true -> false "
+                            "(googlevideo 403s ffmpeg CDN reads)")
+        data["_yt_seed_migrated"] = True
+        _save_json(data)
+    except Exception as e:
+        logging.warning("Settings migration failed: %s", e)
+
+
+_migrate_settings()
+
+
 def get_setting(key: str, default=None) -> str:
     """Read setting: JSON file -> env var -> DEFAULTS -> default arg."""
     file_data = _load_json()

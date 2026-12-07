@@ -361,19 +361,33 @@ def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str |
     Concurrent calls for the same yt_id join the in-flight download.
     """
     key = yt_id or dest_path
-    with _inflight_lock:
-        entry = _inflight.get(key)
-        if entry is not None:
-            event, _ = entry
-            joiner = True
-        else:
-            event = threading.Event()
-            _inflight[key] = (event, False)
-            joiner = False
-    if joiner:
+    while True:
+        with _inflight_lock:
+            entry = _inflight.get(key)
+            if entry is not None:
+                event, _ = entry
+                joiner = True
+            else:
+                event = threading.Event()
+                _inflight[key] = (event, False)
+                joiner = False
+        if not joiner:
+            break
         logging.info("[YT] Download already in flight for %s — joining it", key)
-        event.wait(timeout=1800)
-        return os.path.isfile(dest_path)
+        if event.wait(timeout=1300):
+            # Owner finished: use its recorded result when still visible
+            # (entry is popped right after set), else fall back to the file.
+            with _inflight_lock:
+                entry = _inflight.get(key)
+            ok = entry[1] if entry is not None else None
+            return ok if ok is not None else os.path.isfile(dest_path)
+        # Owner never finished within its worst-case runtime (hard thread
+        # kill): if it still holds the registry entry, take it over and
+        # become the owner on the next loop pass.
+        with _inflight_lock:
+            cur = _inflight.get(key)
+            if cur is not None and cur[0] is event:
+                del _inflight[key]
     try:
         ok = _yt_download_once(url, dest_path, resolution, yt_id, expected_duration)
         with _inflight_lock:
