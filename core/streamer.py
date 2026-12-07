@@ -153,7 +153,7 @@ class ChannelStream:
         self._last_gpu_chain = use_gpu_chain
         if use_gpu_chain:
             base_vf = ("scale_vaapi=w=1920:h=1080:force_original_aspect_ratio=decrease,"
-                       "pad_vaapi=w=1920:h=1080:x=(ow-iw)/2:(oh-ih)/2")
+                       "pad_vaapi=w=1920:h=1080:x=(ow-iw)/2:y=(oh-ih)/2")
         else:
             base_vf = (
                 "scale=1920:1080:force_original_aspect_ratio=decrease,"
@@ -254,6 +254,15 @@ class ChannelStream:
             # caller's supervisor).
             cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1",
                         "-reconnect_delay_max", "5"])
+            # googlevideo binds resolved URLs to the resolving client:
+            # ffmpeg must present the same user-agent (and the cookies the
+            # resolve used, when present) or the CDN answers 403.
+            from core.youtube import STREAM_UA, yt_cookies_path
+            cmd.extend(["-user_agent", STREAM_UA,
+                        "-referer", "https://www.youtube.com/"])
+            _ck = yt_cookies_path()
+            if _ck:
+                cmd.extend(["-cookies", _ck])
         if realtime:
             cmd.append("-re")
         if seek_seconds > 0:
@@ -656,6 +665,27 @@ class ChannelStream:
                                          out_s or elapsed, rc, self._current_title)
                             input_path = filepath
                             remote = False
+                            # If the remote seed died before priming produced
+                            # anything, burst-prime from the local file now —
+                            # otherwise the player gets a 1-segment playlist
+                            # and stalls (or black-screens) at cold start.
+                            if primed == 0 and self.preroll_seconds > 0:
+                                prime_len = min(self.preroll_seconds,
+                                                max(0.0, remaining - self.hls_time))
+                                if prime_len >= self.hls_time:
+                                    rc_p, _, out_p = self._encode_chunk(
+                                        filepath, ts_offset, content_pos,
+                                        realtime=False, duration_limit=prime_len,
+                                        is_youtube=is_youtube,
+                                    )
+                                    if rc_p == 0 and not self._stop_event.is_set():
+                                        p = min(prime_len, out_p) if out_p > 0 else prime_len
+                                        primed += p
+                                        ts_offset += p
+                                        content_pos += p
+                                        logging.info("[STREAM] Primed %.1fs on "
+                                                     "local resume for %s",
+                                                     p, self.channel_id)
                             rc, elapsed2, out_s2 = self._encode_chunk(
                                 filepath, ts_offset, content_pos,
                                 realtime=True, is_youtube=is_youtube,

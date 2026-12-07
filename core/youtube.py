@@ -289,6 +289,18 @@ def yt_browse(url: str) -> list[dict]:
         return []
 
 
+def yt_cookies_path() -> str | None:
+    """Path to the Netscape cookie file, if one exists (for ffmpeg inputs)."""
+    return _COOKIES_PATH if _has_cookies() else None
+
+
+# Fixed UA shared by the yt-dlp resolve and the ffmpeg remote-seed read:
+# googlevideo binds resolved URLs to the resolving client's UA and 403s
+# anyone else.
+STREAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
 def yt_get_stream_url(url: str, resolution: str = "1080") -> str | None:
     """Resolve a direct single-file CDN URL for a YouTube video (no download).
 
@@ -304,7 +316,8 @@ def yt_get_stream_url(url: str, resolution: str = "1080") -> str | None:
         f"/b[acodec!=none]"
     )
     try:
-        result = _run_ytdlp(["--no-playlist", "-g", "-f", fmt, url], timeout=30)
+        result = _run_ytdlp(["--no-playlist", "--user-agent", STREAM_UA,
+                             "-g", "-f", fmt, url], timeout=30)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
                 line = line.strip()
