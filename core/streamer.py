@@ -61,6 +61,8 @@ class ChannelStream:
         self._hls_proc = None
         self._thread = None
         self._stop_event = threading.Event()
+        self._gen = ""
+        self._last_gpu_chain = False
         self._started_at = None
         self._current_title = ""
         self._last_access = time.time()
@@ -82,6 +84,14 @@ class ChannelStream:
         for f in os.listdir(self.hls_dir):
             if f.endswith(".ts") or f.endswith(".m3u8") or f.endswith(".tmp"):
                 os.remove(os.path.join(self.hls_dir, f))
+        # Generation token: a stale run-loop thread from a previous stream
+        # instance must not wipe this stream's segments in its finally block.
+        self._gen = os.urandom(8).hex()
+        try:
+            with open(os.path.join(self.hls_dir, ".gen"), "w") as fh:
+                fh.write(self._gen)
+        except OSError:
+            pass
 
         self._stop_event.clear()
         self._started_at = time.time()
@@ -140,6 +150,7 @@ class ChannelStream:
         # software path. self._gpu_chain_ok flips off at runtime on failure.
         use_gpu_chain = (hw_upload and self.gpu_filters and self._gpu_chain_ok
                          and not is_bump and not use_poster)
+        self._last_gpu_chain = use_gpu_chain
         if use_gpu_chain:
             base_vf = ("scale_vaapi=w=1920:h=1080:force_original_aspect_ratio=decrease,"
                        "pad_vaapi=w=1920:h=1080:x=(ow-iw)/2:(oh-ih)/2")
@@ -258,7 +269,7 @@ class ChannelStream:
                 f"[main][poster]overlay=55:50[wp];"
                 f"[wp][wm]overlay=W-w-20:H-h-20:shortest=1{hwup}"
             )
-            cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
+            cmd.extend(["-filter_complex", fc, "-map", "0:a:0?"])
         elif use_poster:
             cmd.extend(["-i", next_poster])
             fc = (
@@ -266,7 +277,7 @@ class ChannelStream:
                 f"[0:v]{vf}[main];"
                 f"[main][poster]overlay=55:50{hwup}"
             )
-            cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
+            cmd.extend(["-filter_complex", fc, "-map", "0:a:0?"])
         elif use_wm:
             cmd.extend(["-loop", "1", "-i", self.branding_logo_path])
             if use_gpu_chain:
@@ -281,9 +292,9 @@ class ChannelStream:
                     f"[0:v]{vf}[main];"
                     f"[main][wm]overlay=W-w-20:H-h-20:shortest=1{hwup}"
                 )
-            cmd.extend(["-filter_complex", fc, "-map", "0:a:0"])
+            cmd.extend(["-filter_complex", fc, "-map", "0:a:0?"])
         else:
-            cmd.extend(["-map", "0:v:0", "-map", "0:a:0", "-vf", vf + hwup])
+            cmd.extend(["-map", "0:v:0", "-map", "0:a:0?", "-vf", vf + hwup])
 
         # Video encoder selection: libx264 (CPU) or hardware (VAAPI/QSV/NVENC).
         # For hardware encoders VIDEO_CRF doubles as the QP/quality value.
@@ -299,6 +310,7 @@ class ChannelStream:
                       "-preset", preset, "-profile:v", "high"]
 
         cmd.extend([
+            "-progress", "pipe:2",
             "-r", "30",
             *vcodec,
             "-force_key_frames", f"expr:gte(t,n_forced*{self.hls_time})",
@@ -404,11 +416,15 @@ class ChannelStream:
                       is_bump: bool = False, bump_duration: float = 0.0,
                       next_title: str = "", next_poster: str = ""):
         """Spawn one encoder process and pump its MPEG-TS stdout into the
-        HLS segmenter's stdin. Returns (returncode, wall_elapsed_seconds).
+        HLS segmenter's stdin. Returns (returncode, wall_elapsed, out_seconds)
+        where out_seconds is the encoded content duration reported by ffmpeg
+        -progress (0.0 if unavailable).
 
-        If the GPU filter chain fails within its first seconds, retries once
-        with the software chain and disables the GPU chain for the rest of
-        this session (runtime fallback for driver/filter incompatibility).
+        If the GPU filter chain fails before emitting any bytes, retries
+        once with the software chain and disables the GPU chain for the
+        rest of this session (runtime fallback for driver/filter
+        incompatibility). Never retries once bytes reached the segmenter —
+        re-pumping the same PTS range would corrupt the stream.
         """
         attempts = 0
         while True:
@@ -420,16 +436,46 @@ class ChannelStream:
                 is_youtube=is_youtube, realtime=realtime,
                 duration_limit=duration_limit, remote=remote,
             )
-            gpu_used = (self.encoder == "h264_vaapi" and self.gpu_filters
-                        and self._gpu_chain_ok and not is_bump and not next_title)
+            gpu_used = self._last_gpu_chain
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self._enc_proc = proc
+
+            # Drain stderr on a daemon thread: ffmpeg must NEVER block on a
+            # full stderr pipe (it would stall stdout and deadlock the pump).
+            # The -progress blocks written to stderr are parsed for the last
+            # out_time_us so callers learn the true encoded duration.
+            err_tail = []
+            out_us = [0]
+
+            def _drain(p=proc, tail=err_tail, ou=out_us):
+                try:
+                    if p.stderr is None:
+                        return
+                    for raw in p.stderr:
+                        line = raw.decode("utf-8", errors="replace").rstrip()
+                        if line:
+                            tail.append(line)
+                            if len(tail) > 60:
+                                del tail[:-60]
+                            if line.startswith("out_time_us="):
+                                try:
+                                    ou[0] = max(ou[0], int(line.split("=", 1)[1]))
+                                except ValueError:
+                                    pass
+                except Exception:
+                    pass
+
+            drainer = threading.Thread(target=_drain, daemon=True)
+            drainer.start()
+
             started = time.time()
+            bytes_written = 0
             try:
                 while not self._stop_event.is_set():
                     chunk = proc.stdout.read(65536)
                     if not chunk:
                         break
+                    bytes_written += len(chunk)
                     try:
                         self._hls_proc.stdin.write(chunk)
                     except (BrokenPipeError, OSError):
@@ -440,30 +486,27 @@ class ChannelStream:
                 proc.wait()
                 rc = proc.returncode
                 elapsed = time.time() - started
-                err = ""
-                if rc != 0:
-                    try:
-                        err = proc.stderr.read().decode("utf-8", errors="replace")[-500:]
-                    except Exception:
-                        pass
             finally:
                 self._enc_proc = None
+                drainer.join(timeout=2)
                 try:
                     if proc.stderr:
                         proc.stderr.close()
                 except Exception:
                     pass
+            err = "\n".join(err_tail[-12:])[-500:]
+            out_seconds = out_us[0] / 1_000_000.0
             if rc != 0 and not self._stop_event.is_set():
-                if gpu_used and elapsed < 5 and attempts == 1:
+                if gpu_used and bytes_written == 0 and elapsed < 5 and attempts == 1:
                     logging.warning(
-                        "[STREAM] GPU filter chain failed instantly for %s (%s) — "
+                        "[STREAM] GPU filter chain failed with no output for %s (%s) — "
                         "falling back to software chain for this session",
                         self.channel_id, err)
                     self._gpu_chain_ok = False
                     continue
                 logging.error("[STREAM] Encoder exited %d for [%s]: %s",
                               rc, self._current_title, err)
-            return rc, elapsed
+            return rc, elapsed, out_seconds
 
     def _run_loop(self):
         try:
@@ -564,46 +607,62 @@ class ChannelStream:
                         prime_len = min(self.preroll_seconds,
                                         max(0.0, avail - self.hls_time))
                         if prime_len >= self.hls_time:
-                            rc, elapsed = self._encode_chunk(
+                            rc, elapsed, out_s = self._encode_chunk(
                                 input_path, ts_offset, seek,
                                 realtime=False, duration_limit=prime_len,
                                 remote=remote, is_youtube=is_youtube,
                             )
                             if rc == 0 and not self._stop_event.is_set():
-                                primed = prime_len
+                                # Trust ffmpeg's reported output duration, not
+                                # the nominal prime_len: the input may have
+                                # ended early (short/wrong duration metadata),
+                                # and advancing seek past EOF would make the
+                                # realtime encode skip the entry entirely.
+                                primed = min(prime_len, out_s) if out_s > 0 else prime_len
                                 ts_offset += primed
                                 seek += primed
                                 logging.info("[STREAM] Primed %.1fs for %s in %.1fs",
-                                             prime_len, self.channel_id, elapsed)
+                                             primed, self.channel_id, elapsed)
                             else:
                                 logging.warning("[STREAM] Priming failed (rc=%s) for %s",
                                                 rc, self.channel_id)
 
                     # ── Main encode (realtime paced) ──
-                    rc, elapsed = self._encode_chunk(
+                    rc, elapsed, out_s = self._encode_chunk(
                         input_path, ts_offset, seek,
                         realtime=True, remote=remote, is_youtube=is_youtube,
                         is_bump=is_bump, bump_duration=bump_duration,
                         next_title=next_title, next_poster=next_poster,
                     )
-                    ts_offset += elapsed
+                    # Advance the PTS chain by actual encoded content, not
+                    # wall clock: reconnect stalls on remote inputs inflate
+                    # elapsed without producing content.
+                    ts_offset += out_s if out_s > 0 else elapsed
 
-                    if remote and rc != 0 and not self._stop_event.is_set():
-                        # Remote read died early (URL expiry / network):
-                        # resume from the local file once it is ready.
-                        remaining = (entry.get("duration", 0) or 0) - seek - elapsed
-                        if remaining > self.hls_time and self._ensure_yt_ready(entry):
-                            logging.info("[STREAM] Remote seed died after %.1fs — "
-                                         "resuming [%s] from local file",
-                                         elapsed, self._current_title)
+                    if remote and not self._stop_event.is_set():
+                        # Resume decision from the local file once ready.
+                        # Content position comes from ffmpeg's out_time
+                        # (wall clock lies when the CDN stalled). Also treat
+                        # rc==0 with clearly under-delivered content as a
+                        # truncated CDN response, not a genuine video end.
+                        content_pos = seek + (out_s if out_s > 0 else elapsed)
+                        dur = entry.get("duration", 0) or 0
+                        remaining = (dur - content_pos) if dur > 0 else 0.0
+                        short = (rc != 0) or (dur > 0 and remaining > 2 * self.hls_time)
+                        if short and remaining > self.hls_time \
+                                and self._ensure_yt_ready(entry):
+                            logging.info("[STREAM] Remote seed ended after %.1fs of "
+                                         "content (rc=%s) — resuming [%s] from local file",
+                                         out_s or elapsed, rc, self._current_title)
                             input_path = filepath
                             remote = False
-                            rc, elapsed2 = self._encode_chunk(
-                                filepath, ts_offset, seek + elapsed,
+                            rc, elapsed2, out_s2 = self._encode_chunk(
+                                filepath, ts_offset, content_pos,
                                 realtime=True, is_youtube=is_youtube,
                             )
                             elapsed += elapsed2
-                            ts_offset += elapsed2
+                            out_s += out_s2
+                            ts_offset += out_s2 if out_s2 > 0 else elapsed2
                 except Exception as e:
                     logging.error("[STREAM] Encoder failed for %s: %s", self._current_title, e)
                     continue
@@ -693,14 +752,29 @@ class ChannelStream:
                         pass
         self._enc_proc = None
         self._hls_proc = None
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=5)
         # Clean up HLS files so stale segments don't get served
         self._clean_hls_dir()
         logging.info("[STREAM] Stopped channel %s", self.channel_id)
 
     def _clean_hls_dir(self):
-        """Remove all .ts, .m3u8, .tmp and concat.txt files from this channel's HLS dir."""
+        """Remove all .ts, .m3u8, .tmp and concat.txt files from this channel's HLS dir.
+
+        Skipped when a newer stream instance has claimed the dir (generation
+        token mismatch) — a stale run-loop thread must never wipe a
+        restarted stream's segments.
+        """
         if not os.path.isdir(self.hls_dir):
             return
+        try:
+            with open(os.path.join(self.hls_dir, ".gen")) as fh:
+                if self._gen and fh.read().strip() != self._gen:
+                    logging.info("[STREAM] Skipping HLS cleanup for %s — "
+                                 "dir owned by a newer stream", self.channel_id)
+                    return
+        except OSError:
+            pass
         for f in os.listdir(self.hls_dir):
             if (f.endswith(".ts") or f.endswith(".m3u8")
                     or f.endswith(".tmp") or f == "concat.txt"):

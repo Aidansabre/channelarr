@@ -334,49 +334,64 @@ def hls_playlist(channel_id: str):
     if need_start:
         lock = _get_boot_lock(channel_id)
         if not lock.acquire(timeout=250):
-            raise HTTPException(status_code=503)
-        try:
-            stream_status = shared_state.streamer_mgr.get_status(channel_id)
-            if not stream_status.get("running", False):
-                logging.info("[HLS] Auto-starting channel %s from schedule", channel_id)
-                ok, msg = _start_from_schedule(channel_id)
-                if not ok:
-                    logging.warning("[HLS] Auto-start failed for %s: %s", channel_id, msg)
-                    raise HTTPException(status_code=404)
-            _wait_start = time.time()
-            deadline = _wait_start + 240
-            while time.time() < deadline:
-                if os.path.isfile(playlist):
-                    break
-                time.sleep(0.3)
-            else:
-                record_sample(channel_id, "playlist_cold_wait_ms", (time.time() - _wait_start) * 1000)
-                record_event(channel_id, "playlist_wait_timeout", {"waited_s": 240})
-                logging.error("[HLS] Timed out waiting for playlist: %s", channel_id)
+            # Another waiter may have brought the stream up while we queued
+            # on the lock — serve if it is healthy instead of failing.
+            st = shared_state.streamer_mgr.get_status(channel_id)
+            if not st.get("running", False) and not os.path.isfile(playlist):
                 raise HTTPException(status_code=503)
-            # Wait for the cold-start priming burst to fill the buffer window
-            # before serving: a first playlist with a single segment is what
-            # lets players catch the live edge and stall ~30s in. Serve
-            # whatever exists once the deadline passes (priming disabled or
-            # failed — better than a hard error).
+        else:
             try:
-                preroll = int(float(get_setting("PREROLL_SECONDS", "48") or "0"))
-                hls_time = max(1, int(float(get_setting("HLS_TIME", "6") or "6")))
-            except ValueError:
-                preroll, hls_time = 48, 6
-            target = max(2, min(10, preroll // hls_time)) if preroll > 0 else 2
-            while time.time() < deadline:
+                stream_status = shared_state.streamer_mgr.get_status(channel_id)
+                if not stream_status.get("running", False):
+                    logging.info("[HLS] Auto-starting channel %s from schedule", channel_id)
+                    ok, msg = _start_from_schedule(channel_id)
+                    if not ok:
+                        logging.warning("[HLS] Auto-start failed for %s: %s", channel_id, msg)
+                        raise HTTPException(status_code=404)
+                _wait_start = time.time()
+                deadline = _wait_start + 240
+                st = {}
+                while time.time() < deadline:
+                    if os.path.isfile(playlist):
+                        break
+                    # Early bail: stream thread died before producing a
+                    # playlist — don't burn the full deadline on a dead stream.
+                    st = shared_state.streamer_mgr.get_status(channel_id)
+                    if not st.get("running", False):
+                        break
+                    time.sleep(0.3)
+                if not os.path.isfile(playlist):
+                    record_sample(channel_id, "playlist_cold_wait_ms", (time.time() - _wait_start) * 1000)
+                    record_event(channel_id, "playlist_wait_timeout", {"waited_s": round(time.time() - _wait_start, 1)})
+                    logging.error("[HLS] No playlist for %s (stream running=%s)",
+                                  channel_id, st.get("running", False))
+                    raise HTTPException(status_code=503)
+                # Wait for the cold-start priming burst to fill the buffer
+                # window before serving: a first playlist with a single
+                # segment is what lets players catch the live edge and stall
+                # ~30s in. Own deadline (priming bursts finish in seconds) so
+                # a short first entry with fewer segments than the target
+                # still serves promptly instead of stalling to the 240s
+                # cold-start deadline.
                 try:
-                    have = sum(1 for f in os.listdir(hls_dir)
-                               if f.endswith(".ts") and not f.endswith(".tmp"))
-                except OSError:
-                    have = 0
-                if have >= target:
-                    break
-                time.sleep(0.3)
-            record_sample(channel_id, "playlist_cold_wait_ms", (time.time() - _wait_start) * 1000)
-        finally:
-            lock.release()
+                    preroll = int(float(get_setting("PREROLL_SECONDS", "48") or "0"))
+                    hls_time = max(1, int(float(get_setting("HLS_TIME", "6") or "6")))
+                except ValueError:
+                    preroll, hls_time = 48, 6
+                target = max(2, min(10, preroll // hls_time)) if preroll > 0 else 2
+                prime_deadline = time.time() + 45
+                while time.time() < prime_deadline:
+                    try:
+                        have = sum(1 for f in os.listdir(hls_dir)
+                                   if f.endswith(".ts") and not f.endswith(".tmp"))
+                    except OSError:
+                        have = 0
+                    if have >= target:
+                        break
+                    time.sleep(0.3)
+                record_sample(channel_id, "playlist_cold_wait_ms", (time.time() - _wait_start) * 1000)
+            finally:
+                lock.release()
 
     if not os.path.isfile(playlist):
         _warm_wait_start = time.time()

@@ -298,10 +298,10 @@ def yt_get_stream_url(url: str, resolution: str = "1080") -> str | None:
     carries both video and audio.
     """
     fmt = (
-        f"b[height<={resolution}][vcodec^=avc1]"
-        f"/b[height<={resolution}][ext=mp4]"
-        f"/b[height<={resolution}]"
-        f"/b"
+        f"b[height<={resolution}][vcodec^=avc1][acodec!=none]"
+        f"/b[height<={resolution}][acodec!=none][ext=mp4]"
+        f"/b[height<={resolution}][acodec!=none]"
+        f"/b[acodec!=none]"
     )
     try:
         result = _run_ytdlp(["--no-playlist", "-g", "-f", fmt, url], timeout=30)
@@ -363,12 +363,18 @@ def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str |
             if expected_duration and expected_duration > 0:
                 actual = _ffprobe_duration(dest_path)
                 if actual < expected_duration * 0.9:
-                    logging.error("[YT] Download truncated: %s (%.0fs of %.0fs expected) — deleting",
+                    logging.error("[YT] Download truncated: %s (%.0fs of %.0fs expected) — quarantining",
                                   dest_path, actual, expected_duration)
+                    # Quarantine (rename) rather than relying on unlink: a
+                    # leftover truncated file would be trusted forever by
+                    # the already_present check and yt-dlp --no-overwrites.
                     try:
                         os.remove(dest_path)
                     except OSError:
-                        pass
+                        try:
+                            os.replace(dest_path, dest_path + ".bad")
+                        except OSError:
+                            pass
                     _record_yt_failure(yt_id or "")
                     return False
             logging.info("[YT] Download complete: %s", dest_path)
@@ -521,10 +527,48 @@ def _cache_worker_tick():
     # and we'd risk deleting files still wanted by un-walked channels.
     if aborted:
         return
+    # Re-check activity before cleanup: the tick may have spent many minutes
+    # in downloads, and a channel that became active mid-tick must not have
+    # its files cleaned out from under the freshly-started stream.
+    if mode == "ondemand" and _session_active is not None:
+        for ch in channels:
+            try:
+                if not _session_active(ch.get("id", "")):
+                    continue
+            except Exception:
+                continue
+            sched = ch.get("materialized_schedule", [])
+            if not sched:
+                continue
+            try:
+                idx2, _ = find_schedule_position(ch)
+            except Exception:
+                idx2 = None
+            if idx2 is None:
+                idx2 = 0
+            n = 0
+            j = idx2
+            checked2 = 0
+            while n < 3 and checked2 < len(sched):
+                e = sched[j % len(sched)]
+                if e.get("type") == "youtube" and e.get("yt_id"):
+                    needed_ids.add(e["yt_id"])
+                    n += 1
+                j += 1
+                checked2 += 1
     cache = _cache_dir()
     if os.path.isdir(cache):
         now = time.time()
         for f in os.listdir(cache):
+            if f.endswith(".bad"):
+                # Quarantined truncated files: the download already failed
+                # and is on cooldown; the quarantine only had to outlive the
+                # tick's already_present checks.
+                try:
+                    os.remove(os.path.join(cache, f))
+                except OSError:
+                    pass
+                continue
             if not f.endswith(".mp4"):
                 continue
             yt_id = f.replace(".mp4", "")
