@@ -354,6 +354,41 @@ _inflight_lock = threading.Lock()
 _inflight = {}  # yt_id -> (threading.Event, bool result)
 
 
+def yt_get_section(url: str, start: float, end: float, dest_path: str,
+                   timeout: int = 90) -> bool:
+    """Download a short playable slice [start, end] via HTTP Range requests.
+
+    Section-seeding for cold starts: the slice (a few MB) is ready in
+    seconds while the full download continues in parallel; ffmpeg primes
+    the HLS window from it instead of waiting for gigabytes.
+    """
+    fmt = "b[vcodec^=avc1][acodec!=none]/b[acodec!=none][ext=mp4]/b[acodec!=none]"
+    try:
+        result = _run_ytdlp([
+            "--no-playlist",
+            "--download-sections", f"*{max(0.0, start):.1f}-{end:.1f}",
+            "-f", fmt,
+            "-o", dest_path,
+            url,
+        ], timeout=timeout)
+        if (result.returncode == 0 and os.path.isfile(dest_path)
+                and os.path.getsize(dest_path) > 200_000):
+            logging.info("[YT] Section seed ready: %s (%.1f MB)", dest_path,
+                         os.path.getsize(dest_path) / 1e6)
+            return True
+        logging.warning("[YT] Section seed failed for %s: %s", url,
+                        (result.stderr or "")[-200:])
+        try:
+            if os.path.isfile(dest_path):
+                os.remove(dest_path)
+        except OSError:
+            pass
+        return False
+    except Exception as e:
+        logging.warning("[YT] Section seed error for %s: %s", url, e)
+        return False
+
+
 def yt_download(url: str, dest_path: str, resolution: str = "1080", yt_id: str | None = None,
                 expected_duration: float = 0.0) -> bool:
     """Download a YouTube video to a specific path. Returns True on success.
@@ -626,6 +661,16 @@ def _cache_worker_tick():
     if os.path.isdir(cache):
         now = time.time()
         for f in os.listdir(cache):
+            if f.endswith(".seed.mp4"):
+                # Section-seed slices: transient by design; sweep anything
+                # older than 30 min (an active seed is far younger).
+                try:
+                    fp = os.path.join(cache, f)
+                    if now - os.path.getmtime(fp) > 1800:
+                        os.remove(fp)
+                except OSError:
+                    pass
+                continue
             if f.endswith(".bad"):
                 # Quarantined truncated files: the download already failed
                 # and is on cooldown; the quarantine only had to outlive the

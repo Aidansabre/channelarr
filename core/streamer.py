@@ -522,7 +522,7 @@ class ChannelStream:
                     logging.warning(
                         "[STREAM] GPU filter chain failed with no output for %s (%s) — "
                         "falling back to software chain for this session",
-                        self.channel_id, err)
+                        self.channel_id, "\n".join(err_tail[-40:])[-900:])
                     self._gpu_chain_ok = False
                     continue
                 logging.error("[STREAM] Encoder exited %d for [%s]: %s",
@@ -594,6 +594,8 @@ class ChannelStream:
                 # YouTube: pre-fetch upcoming and make current available
                 input_path = filepath
                 remote = False
+                seeded = False
+                seed_path = ""
                 if is_youtube:
                     self._prefetch_yt(schedule, i)
                     if not os.path.isfile(filepath):
@@ -613,7 +615,23 @@ class ChannelStream:
                                 logging.info("[STREAM] Remote-seeding [%s] from CDN "
                                              "(download running in background)",
                                              self._current_title)
-                        if not remote and not self._ensure_yt_ready(entry):
+                        if (not remote and is_first and self.preroll_seconds > 0):
+                            # Section-seed: fetch just the slice we are about to
+                            # play (HTTP Range, a few MB, seconds) so priming
+                            # can start now while the full download continues.
+                            from core.youtube import yt_get_section
+                            seed_path = filepath + ".seed.mp4"
+                            if yt_get_section(entry.get("url", ""), seek,
+                                              seek + self.preroll_seconds + 15,
+                                              seed_path):
+                                input_path = seed_path
+                                seeded = True
+                                seek = 0.0  # slice already starts at the schedule position
+                                logging.info("[STREAM] Section-seeded [%s] from a %.0fs "
+                                             "slice (full download running in background)",
+                                             self._current_title,
+                                             self.preroll_seconds + 15)
+                        if not remote and not seeded and not self._ensure_yt_ready(entry):
                             logging.warning("[STREAM] Skipping YouTube item %s — download failed",
                                             entry.get("yt_id", ""))
                             continue
@@ -684,17 +702,19 @@ class ChannelStream:
                     # elapsed without producing content.
                     ts_offset += out_s if out_s > 0 else elapsed
 
-                    if remote and not self._stop_event.is_set():
+                    if (remote or seeded) and not self._stop_event.is_set():
                         # Resume decision from the local file once ready.
                         # Content position comes from ffmpeg's out_time
                         # ONLY: out_s == 0 means nothing was encoded, while
                         # wall-clock elapsed may include reconnect stalls —
                         # falling back to it would skip unplayed content.
-                        content_pos = seek + out_s
+                        # A seeded slice starts at the schedule position, so
+                        # its absolute position adds entry_start_seek back.
+                        content_pos = seek + out_s + (entry_start_seek if seeded else 0.0)
                         dur = entry.get("duration", 0) or 0
                         remaining = (dur - content_pos) if dur > 0 else 0.0
-                        short = (rc != 0) or (dur > 0 and remaining > 2 * self.hls_time)
-                        if short and remaining > self.hls_time \
+                        short = (rc != 0) or seeded or (dur > 0 and remaining > 2 * self.hls_time)
+                        if short and (remaining > self.hls_time or (dur == 0 and seeded)) \
                                 and self._ensure_yt_ready(entry):
                             logging.info("[STREAM] Remote seed ended after %.1fs of "
                                          "content (rc=%s) — resuming [%s] from local file",
@@ -729,6 +749,11 @@ class ChannelStream:
                             elapsed += elapsed2
                             out_s += out_s2
                             ts_offset += out_s2 if out_s2 > 0 else elapsed2
+                    if seeded and seed_path and os.path.isfile(seed_path):
+                        try:
+                            os.remove(seed_path)
+                        except OSError:
+                            pass
                 except Exception as e:
                     logging.error("[STREAM] Encoder failed for %s: %s", self._current_title, e)
                     continue
