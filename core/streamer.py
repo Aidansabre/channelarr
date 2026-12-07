@@ -506,7 +506,14 @@ class ChannelStream:
             err = "\n".join(err_tail[-12:])[-500:]
             out_seconds = out_us[0] / 1_000_000.0
             if rc != 0 and not self._stop_event.is_set():
-                if gpu_used and bytes_written == 0 and elapsed < 5 and attempts == 1:
+                # Only blame the GPU chain when stderr actually complains
+                # about filters/VAAPI — an input error (e.g. CDN 403) dying
+                # fast with no output must not disable the GPU chain.
+                low = err.lower()
+                filter_err = ("vaapi" in low or "filter" in low
+                              or "hwupload" in low)
+                if (gpu_used and bytes_written == 0 and elapsed < 5
+                        and attempts == 1 and filter_err):
                     logging.warning(
                         "[STREAM] GPU filter chain failed with no output for %s (%s) — "
                         "falling back to software chain for this session",
@@ -896,7 +903,7 @@ class StreamerManager:
             show_next=show_next,
             branding_logo_path=branding_logo_path,
             preroll_seconds=float(self._get("PREROLL_SECONDS", "48") or 0),
-            remote_seed=self._get("YT_REMOTE_SEED", "true").lower() != "false",
+            remote_seed=self._get("YT_REMOTE_SEED", "false").lower() == "true",
             gpu_filters=self._get("GPU_FILTERS", "true").lower() != "false",
         )
         stream.start()

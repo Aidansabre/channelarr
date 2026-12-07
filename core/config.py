@@ -33,7 +33,10 @@ DEFAULTS = {
     "YT_CACHE_GRACE_HOURS": "48",
     # Cold-start playback straight from the YouTube CDN URL when the cached
     # file is missing (ffmpeg -ss over HTTP Range), download runs in parallel.
-    "YT_REMOTE_SEED": "true",
+    # Default off: googlevideo 403s ffmpeg reads even with matching UA +
+    # cookies (deeper client fingerprinting); the download-then-prime path
+    # is the reliable cold start. Set true to re-enable if that changes.
+    "YT_REMOTE_SEED": "false",
     # Full VAAPI GPU filter chain (hw decode + scale_vaapi/pad_vaapi/
     # overlay_vaapi) when VIDEO_ENCODER=h264_vaapi. Auto-falls back to the
     # software chain at runtime if the GPU chain fails.
