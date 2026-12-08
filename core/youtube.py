@@ -442,19 +442,18 @@ def _yt_download_once(url: str, dest_path: str, resolution: str, yt_id: str | No
     are deleted and recorded as failures.
     """
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-    # Smallest video stream first: AV1/VP9 carry ~half the bytes of H.264 at
-    # the same quality (measured on Rhomn5Um9dg: 1080p60 AV1 = 515 MB vs
-    # H.264 = 1.08 GiB), and the streamer re-encodes to h264 anyway, so the
-    # cached codec is free — gfx1151's VCN decodes AV1/VP9 in hardware and
-    # dav1d covers software. YouTube has no single-file 1080p format (muxed
-    # caps at 720p), so the merge step stays; this halves its inputs.
+    # Resolution-first, codec-second: a codec-preference ladder (av01 tier
+    # first) silently downgraded old videos whose AV1 run stops at 360p while
+    # H.264 offers 720p (measured: CKZMoqjy1uE cached as vp9 640x360 despite
+    # 720p being available). -S sorts the pool: closest to the res cap first,
+    # then prefer AV1, then VP9 (smallest bytes at the winning resolution).
+    # Verified: 720p-only video -> 136+140; AV1-1080p video -> 399+140.
     fmt = (
-        f"bestvideo[height<={resolution}][vcodec^=av01]+bestaudio[ext=m4a]"
-        f"/bestvideo[height<={resolution}][vcodec^=vp09]+bestaudio[ext=m4a]"
-        f"/bestvideo[height<={resolution}][vcodec^=avc1]+bestaudio[ext=m4a]"
-        f"/bestvideo[height<={resolution}]+bestaudio"
-        f"/best[height<={resolution}]/best"
+        f"bv*[height<={resolution}]+ba[ext=m4a]"
+        f"/bv*[height<={resolution}]+ba"
+        f"/b[height<={resolution}]/b"
     )
+    fmt_sort = f"res:{resolution},vcodec:av01,vcodec:vp09"
     timeout_s = 1200
     if expected_duration and expected_duration > 0:
         timeout_s = int(min(max(1200, expected_duration * 12), 6 * 3600))
@@ -462,6 +461,7 @@ def _yt_download_once(url: str, dest_path: str, resolution: str, yt_id: str | No
         args = [
             "--no-playlist",
             "-f", fmt,
+            "-S", fmt_sort,
             "--merge-output-format", "mp4",
             # yt-dlp's default stamps the finished file with the video's
             # UPLOAD date; the cache worker's 48h grace uses mtime, so the
