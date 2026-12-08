@@ -434,11 +434,18 @@ class ChannelStream:
                       realtime: bool = True, duration_limit: float = 0.0,
                       remote: bool = False, is_youtube: bool = False,
                       is_bump: bool = False, bump_duration: float = 0.0,
-                      next_title: str = "", next_poster: str = ""):
+                      next_title: str = "", next_poster: str = "",
+                      stop_check=None):
         """Spawn one encoder process and pump its MPEG-TS stdout into the
         HLS segmenter's stdin. Returns (returncode, wall_elapsed, out_seconds)
         where out_seconds is the encoded content duration reported by ffmpeg
         -progress (0.0 if unavailable).
+
+        stop_check: optional callable polled after each pumped chunk (~1 s at
+        realtime pacing); returning True terminates the encoder early so the
+        caller can switch inputs (e.g. seed slice -> landed download). The
+        segmenter's temp_file flag guarantees the partial last segment is
+        never published, so a mid-segment kill is clean.
 
         If the GPU filter chain fails before emitting any bytes, retries
         once with the software chain and disables the GPU chain for the
@@ -490,6 +497,7 @@ class ChannelStream:
 
             started = time.time()
             bytes_written = 0
+            stopped_early = False
             try:
                 while not self._stop_event.is_set():
                     chunk = proc.stdout.read(65536)
@@ -501,6 +509,18 @@ class ChannelStream:
                     except (BrokenPipeError, OSError):
                         logging.error("[STREAM] HLS pipe broke for %s", self.channel_id)
                         self._stop_event.set()
+                        break
+                    if stop_check is not None and stop_check():
+                        # Publish the just-read chunk FIRST so the encoded
+                        # content counted by -progress is all on air; a
+                        # mid-segment kill is clean (segmenter temp_file flag).
+                        logging.info("[STREAM] Early switch requested for %s — "
+                                     "stopping encoder", self.channel_id)
+                        stopped_early = True
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            pass
                         break
                 proc.stdout.close()
                 proc.wait()
@@ -516,7 +536,7 @@ class ChannelStream:
                     pass
             err = "\n".join(err_tail[-12:])[-500:]
             out_seconds = out_us[0] / 1_000_000.0
-            if rc != 0 and not self._stop_event.is_set():
+            if rc != 0 and not stopped_early and not self._stop_event.is_set():
                 # Only blame the GPU chain when the failure is NOT an input
                 # error (a CDN 403 dying fast with no output must not
                 # disable the GPU chain). Zero bytes were pumped, so the
@@ -724,9 +744,14 @@ class ChannelStream:
                         # Seed exhausted but the full download has not landed:
                         # KEEP STREAMING instead of blocking on the download —
                         # a blocking wait starves the segmenter and the player
-                        # freezes the moment its buffer drains. Extend the seed
-                        # with successive slices until the local file appears,
-                        # the entry runs out, or the download fails.
+                        # freezes the moment its buffer drains. Fetch ONE
+                        # generous slice (15 min of low-res ~ 25 MB, seconds
+                        # to fetch) and encode it with an early-switch watcher:
+                        # the instant the local file lands the encoder is
+                        # stopped mid-slice and we resume from the local file
+                        # — no low-res tail after the file arrives. The loop
+                        # only iterates if the download is slower than the
+                        # slice itself (rare).
                         if short and not os.path.isfile(filepath):
                             from core.youtube import yt_get_section, yt_get_stream_url
                             while (not self._stop_event.is_set()
@@ -734,13 +759,13 @@ class ChannelStream:
                                    and entry.get("yt_id", "") not in self._yt_failures
                                    and (dur == 0
                                         or content_pos < dur - self.hls_time)):
-                                slice_end = content_pos + self.preroll_seconds + 15
+                                slice_end = content_pos + 900.0
                                 if dur > 0:
                                     slice_end = min(slice_end, dur)
                                 if seeded:
                                     ok_s = yt_get_section(entry.get("url", ""),
                                                           content_pos, slice_end,
-                                                          seed_path)
+                                                          seed_path, timeout=300)
                                     src, src_seek = seed_path, 0.0
                                 else:
                                     src = yt_get_stream_url(entry.get("url", "")) or ""
@@ -748,9 +773,13 @@ class ChannelStream:
                                     ok_s = bool(src)
                                 if not ok_s:
                                     break
+                                if os.path.isfile(filepath):
+                                    break  # landed during the fetch: skip the slice
                                 rc_s, el_s, out_s3 = self._encode_chunk(
                                     src, ts_offset, src_seek,
-                                    realtime=True, is_youtube=is_youtube)
+                                    realtime=True, is_youtube=is_youtube,
+                                    stop_check=lambda: (os.path.isfile(filepath)
+                                                        or self._stop_event.is_set()))
                                 elapsed += el_s
                                 out_s += out_s3
                                 step = out_s3 if out_s3 > 0 else el_s
