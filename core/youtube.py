@@ -716,3 +716,37 @@ def _cache_worker_tick():
                 logging.info("[YT] Cache worker: cleaned up %s (no longer needed)", yt_id)
             except OSError:
                 pass
+        # Hard quota: with the grace period actually working now, 5 active
+        # channels x (current + next 2) x ~1.5 GB can exceed the host disk.
+        # Evict oldest-first (never needed_ids, never transient seeds) until
+        # the cache fits YT_CACHE_MAX_GB (0 disables).
+        try:
+            quota_bytes = float(get_setting("YT_CACHE_MAX_GB", "8") or "8") * 1e9
+        except ValueError:
+            quota_bytes = 8e9
+        if quota_bytes > 0:
+            sized = []
+            total = 0
+            for f in os.listdir(cache):
+                if not f.endswith(".mp4") or f.endswith(".seed.mp4"):
+                    continue
+                fp = os.path.join(cache, f)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                total += st.st_size
+                if f[:-4] not in needed_ids:
+                    sized.append((st.st_mtime, st.st_size, fp))
+            if total > quota_bytes:
+                sized.sort()  # oldest first
+                for _mt, size, fp in sized:
+                    if total <= quota_bytes:
+                        break
+                    try:
+                        os.remove(fp)
+                        total -= size
+                        logging.info("[YT] Cache worker: quota evict %s (%.1f GB cached)",
+                                     os.path.basename(fp)[:-4], total / 1e9)
+                    except OSError:
+                        pass
