@@ -4,6 +4,33 @@ A self-hosted custom TV channel builder. Create your own 24/7 live TV channels f
 
 YouTube videos are cached intelligently — a background worker keeps the current and upcoming videos pre-downloaded so channels start instantly. Old videos are cleaned up automatically. Storage stays bounded to a small rolling cache.
 
+## Changes in this fork (`hwaccel` branch)
+
+This fork carries 20 commits on top of upstream, grouped as:
+
+**Hardware encoding**
+- `VIDEO_ENCODER` setting: `libx264` (default) | `h264_vaapi` | `h264_qsv` | `h264_nvenc`, with `VAAPI_DEVICE` and `VIDEO_CRF`-as-QP. Optional full-GPU filter chain (`GPU_FILTERS`: `scale_vaapi`/`pad_vaapi` in VRAM) with runtime auto-fallback to the software chain.
+- Base image Debian bookworm → trixie (Mesa 25 — required for gfx1151/Ryzen AI Max VAAPI).
+
+**YouTube anti-bot**
+- Deno + `yt-dlp-ejs` in the image so yt-dlp can solve YouTube's n-challenge (without a JS runtime: "Only images are available").
+- Cookie support for `/app/data/yt_cookies.txt` (throwaway account) picked up automatically.
+
+**Jellyfin 12 compatibility**
+- Auth header sends `Authorization: MediaBrowser Token="…"` (Kestrel rejects the legacy `X-MediaBrowser-Token` / `?api_key=` styles).
+
+**Cold start (tune-in in ~15 s instead of 1–3 min)**
+- **Priming:** the first entry burst-encodes `PREROLL_SECONDS` (default 48) into the HLS window before realtime encoding starts; the playlist request is held until the window is full.
+- **Section-seed:** an uncached entry plays immediately from a ~63 s `yt-dlp --download-sections` Range slice while the full download runs in background.
+- **Seed extension + early switch:** if the download hasn't landed when the seed runs out, one generous 900 s low-res slice bridges, and the encoder is stopped the instant the full file appears — the stream resumes from the local file at the exact content position (ffmpeg `out_time_us` accounting). No freeze, no low-res tail.
+
+**Cache correctness & disk hygiene**
+- `--no-mtime` on downloads: yt-dlp otherwise stamps files with the video's *upload* date, which silently defeated the 48 h post-playback grace period and caused constant delete→re-download churn.
+- Resolution-first format selector preferring AV1/VP9 (≈half the bytes of H.264 at equal quality; `-S "res:R,vcodec:av01,vcodec:vp09"`).
+- `YT_CACHE_MAX_GB` hard quota (default 8, `0` disables): oldest-first eviction beyond the cap; in-use, next-needed, and seed files are never evicted.
+- Duration-aware download timeout (capped at 6 h) so multi-hour concerts don't time out.
+- Concurrent download dedupe via an in-flight registry; both FFmpeg stderr pipes drained on daemon threads (undrained PIPE = deadlock).
+
 ## What It Does
 
 Channelarr lets you build TV channels that feel like real broadcast television. Add movies, shows, and YouTube content to a channel, configure bumps (short interstitial clips like station idents or "up next" segments), and the app generates a persistent EPG schedule with real timestamps. When a client requests a stream, encoding starts from wherever the schedule says it should be — even mid-episode — just like tuning into a real TV channel.
@@ -70,10 +97,26 @@ services:
       - channelarr-logs:/app/logs
     environment:
       - BASE_URL=http://your-server-ip:5045
+      - PG_HOST=db
+      - PG_USER=channelarr
+      - PG_PASS=change-me
+      - PG_DB=channelarr
+    depends_on:
+      - db
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: channelarr
+      POSTGRES_USER: channelarr
+      POSTGRES_PASSWORD: ***
+    volumes:
+      - pgdata:/var/lib/postgresql/data
 
 volumes:
   channelarr-data:
   channelarr-logs:
+  pgdata:
 ```
 
 ```bash
@@ -161,6 +204,14 @@ All settings are configurable from the web UI under **Settings**:
 | X264_THREADS | `4` | x264 encoder threads |
 | AUDIO_BITRATE | `192k` | AAC audio bitrate |
 | YT_CACHE_PATH | `/yt_cache` | YouTube video cache directory |
+| VIDEO_ENCODER | `libx264` | Video encoder: `libx264`, `h264_vaapi`, `h264_qsv`, `h264_nvenc` |
+| VAAPI_DEVICE | `/dev/dri/renderD128` | VAAPI render node for `h264_vaapi` |
+| GPU_FILTERS | `true` | Run scale/pad filters on the GPU (auto-falls back to software on failure) |
+| PREROLL_SECONDS | `48` | Burst-primed buffer built before realtime encoding starts |
+| YT_CACHE_MODE | `ondemand` | Cache worker mode (`ondemand` downloads only what's near-air) |
+| YT_CACHE_GRACE_HOURS | `48` | Recently-played videos are kept this long before eviction |
+| YT_CACHE_MAX_GB | `8` | Hard cache quota; oldest-first eviction beyond this (`0` disables) |
+| YT_REMOTE_SEED | `false` | Play CDN URL directly instead of a Range slice (disabled: googlevideo fingerprint-403s ffmpeg reads) |
 | BASE_URL | `http://localhost:5045` | Public base URL for M3U/EPG links |
 
 ## API
@@ -251,7 +302,7 @@ Content files are encoded by FFmpeg to MPEG-TS and piped into an HLS segmenter. 
 
 ### YouTube Integration
 
-A background cache worker monitors all channels with YouTube content and keeps the current + next 2 videos per channel pre-downloaded to a configurable cache directory (`/yt_cache`). Videos are downloaded as H.264 MP4 and encoded with a `veryfast` x264 preset for smoother real-time playback. After a video has played and is no longer in the upcoming window, the cache worker deletes it automatically. Storage stays bounded to a small rolling cache (typically 1-3 GB depending on channel count). YouTube thumbnails are included in the EPG guide and XMLTV export as programme icons.
+A background cache worker monitors all channels with YouTube content and keeps the current + next 2 videos per channel pre-downloaded to a configurable cache directory (`/yt_cache`). Downloads prefer AV1/VP9 at the target resolution (roughly half the bytes of H.264 at equal quality) and are muxed to MP4. Finished files keep their real modification time (`--no-mtime`) so the `YT_CACHE_GRACE_HOURS` grace period works as intended. After a video has played and the grace period passes — or once the cache exceeds `YT_CACHE_MAX_GB` — the cache worker deletes it automatically. If a viewer tunes into an entry that isn't cached yet, a short Range slice section-seeds the stream so playback starts in seconds while the full download lands in background. YouTube thumbnails are included in the EPG guide and XMLTV export as programme icons.
 
 ## Stack
 
@@ -259,7 +310,7 @@ A background cache worker monitors all channels with YouTube content and keeps t
 - **Jinja2** templates + vanilla CSS + vanilla JS
 - **FFmpeg** for encoding (included in Docker image)
 - **yt-dlp** for YouTube metadata and downloads (included in Docker image)
-- JSON file storage (no database)
+- **PostgreSQL** for channel/schedule storage (required; `PG_HOST`/`PG_USER`/`PG_PASS`/`PG_DB` env vars)
 
 ## Requirements
 
