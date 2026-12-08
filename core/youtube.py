@@ -442,11 +442,17 @@ def _yt_download_once(url: str, dest_path: str, resolution: str, yt_id: str | No
     are deleted and recorded as failures.
     """
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    # Smallest video stream first: AV1/VP9 carry ~half the bytes of H.264 at
+    # the same quality (measured on Rhomn5Um9dg: 1080p60 AV1 = 515 MB vs
+    # H.264 = 1.08 GiB), and the streamer re-encodes to h264 anyway, so the
+    # cached codec is free — gfx1151's VCN decodes AV1/VP9 in hardware and
+    # dav1d covers software. YouTube has no single-file 1080p format (muxed
+    # caps at 720p), so the merge step stays; this halves its inputs.
     fmt = (
-        f"bestvideo[height<={resolution}][vcodec^=avc1]+bestaudio[ext=m4a]"
-        f"/bestvideo[height<={resolution}][ext=mp4][vcodec^=avc1]+bestaudio"
-        f"/best[height<={resolution}][vcodec^=avc1]"
-        f"/bestvideo[height<={resolution}][ext=mp4]+bestaudio[ext=m4a]"
+        f"bestvideo[height<={resolution}][vcodec^=av01]+bestaudio[ext=m4a]"
+        f"/bestvideo[height<={resolution}][vcodec^=vp09]+bestaudio[ext=m4a]"
+        f"/bestvideo[height<={resolution}][vcodec^=avc1]+bestaudio[ext=m4a]"
+        f"/bestvideo[height<={resolution}]+bestaudio"
         f"/best[height<={resolution}]/best"
     )
     try:
@@ -459,7 +465,13 @@ def _yt_download_once(url: str, dest_path: str, resolution: str, yt_id: str | No
             url,
         ]
         logging.info("[YT] Downloading %s -> %s", url, dest_path)
-        result = _run_ytdlp(args, timeout=1200)
+        # Duration-aware timeout: a 3.5 h concert at ~1.5 MB/s needs ~25 min,
+        # and the old flat 1200 s killed such downloads mid-flight (resume
+        # churn, repeated "Downloading" lines for the same id).
+        timeout_s = 1200
+        if expected_duration and expected_duration > 0:
+            timeout_s = int(max(1200, expected_duration * 12))
+        result = _run_ytdlp(args, timeout=timeout_s)
         if result.returncode == 0:
             if expected_duration and expected_duration > 0:
                 actual = _ffprobe_duration(dest_path)

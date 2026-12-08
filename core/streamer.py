@@ -721,6 +721,44 @@ class ChannelStream:
                         dur = entry.get("duration", 0) or 0
                         remaining = (dur - content_pos) if dur > 0 else 0.0
                         short = (rc != 0) or seeded or (dur > 0 and remaining > 2 * self.hls_time)
+                        # Seed exhausted but the full download has not landed:
+                        # KEEP STREAMING instead of blocking on the download —
+                        # a blocking wait starves the segmenter and the player
+                        # freezes the moment its buffer drains. Extend the seed
+                        # with successive slices until the local file appears,
+                        # the entry runs out, or the download fails.
+                        if short and not os.path.isfile(filepath):
+                            from core.youtube import yt_get_section, yt_get_stream_url
+                            while (not self._stop_event.is_set()
+                                   and not os.path.isfile(filepath)
+                                   and entry.get("yt_id", "") not in self._yt_failures
+                                   and (dur == 0
+                                        or content_pos < dur - self.hls_time)):
+                                slice_end = content_pos + self.preroll_seconds + 15
+                                if dur > 0:
+                                    slice_end = min(slice_end, dur)
+                                if seeded:
+                                    ok_s = yt_get_section(entry.get("url", ""),
+                                                          content_pos, slice_end,
+                                                          seed_path)
+                                    src, src_seek = seed_path, 0.0
+                                else:
+                                    src = yt_get_stream_url(entry.get("url", "")) or ""
+                                    src_seek = content_pos
+                                    ok_s = bool(src)
+                                if not ok_s:
+                                    break
+                                rc_s, el_s, out_s3 = self._encode_chunk(
+                                    src, ts_offset, src_seek,
+                                    realtime=True, is_youtube=is_youtube)
+                                elapsed += el_s
+                                out_s += out_s3
+                                step = out_s3 if out_s3 > 0 else el_s
+                                ts_offset += step
+                                content_pos += step
+                                if out_s3 <= 0:
+                                    break  # slice yielded no content: stop spinning
+                            remaining = (dur - content_pos) if dur > 0 else 0.0
                         if short and (remaining > self.hls_time or (dur == 0 and seeded)) \
                                 and self._ensure_yt_ready(entry):
                             logging.info("[STREAM] Remote seed ended after %.1fs of "
