@@ -10,6 +10,7 @@ This fork carries 20 commits on top of upstream, grouped as:
 
 **Hardware encoding**
 - `VIDEO_ENCODER` setting: `libx264` (default) | `h264_vaapi` | `h264_qsv` | `h264_nvenc`, with `VAAPI_DEVICE` and `VIDEO_CRF`-as-QP. Optional full-GPU filter chain (`GPU_FILTERS`: `scale_vaapi`/`pad_vaapi` in VRAM) with runtime auto-fallback to the software chain.
+- **gfx1151 caveat (found live 2026-12-08):** the hybrid GPU chain (GPU decode → `scale_vaapi` → `hwdownload` → CPU watermark overlay → `hwupload` → `h264_vaapi`) intermittently emits **solid green macroblock clusters** (uninitialized VAAPI surfaces) while the log stays spotless — continuous PTS, zero decode errors, real-time pacing. The zero-byte auto-fallback cannot catch this because the encoder never dies. Fix on affected hosts: set `GPU_FILTERS=false` (software decode + filters, GPU encode kept) — corruption gone, ~2% host CPU, priming ~15 s instead of ~8 s. If corruption persists with `GPU_FILTERS=false`, the encoder itself is implicated → `VIDEO_ENCODER=libx264`.
 - Base image Debian bookworm → trixie (Mesa 25 — required for gfx1151/Ryzen AI Max VAAPI).
 
 **YouTube anti-bot**
@@ -206,7 +207,7 @@ All settings are configurable from the web UI under **Settings**:
 | YT_CACHE_PATH | `/yt_cache` | YouTube video cache directory |
 | VIDEO_ENCODER | `libx264` | Video encoder: `libx264`, `h264_vaapi`, `h264_qsv`, `h264_nvenc` |
 | VAAPI_DEVICE | `/dev/dri/renderD128` | VAAPI render node for `h264_vaapi` |
-| GPU_FILTERS | `true` | Run scale/pad filters on the GPU (auto-falls back to software on failure) |
+| GPU_FILTERS | `true` | Run scale/pad filters on the GPU (auto-falls back to software on failure). Set `false` on gfx1151/Ryzen AI Max: the hybrid chain can silently emit green-block frames (see fork notes) |
 | PREROLL_SECONDS | `48` | Burst-primed buffer built before realtime encoding starts |
 | YT_CACHE_MODE | `ondemand` | Cache worker mode (`ondemand` downloads only what's near-air) |
 | YT_CACHE_GRACE_HOURS | `48` | Recently-played videos are kept this long before eviction |
