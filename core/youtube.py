@@ -455,22 +455,26 @@ def _yt_download_once(url: str, dest_path: str, resolution: str, yt_id: str | No
         f"/bestvideo[height<={resolution}]+bestaudio"
         f"/best[height<={resolution}]/best"
     )
+    timeout_s = 1200
+    if expected_duration and expected_duration > 0:
+        timeout_s = int(min(max(1200, expected_duration * 12), 6 * 3600))
     try:
         args = [
             "--no-playlist",
             "-f", fmt,
             "--merge-output-format", "mp4",
+            # yt-dlp's default stamps the finished file with the video's
+            # UPLOAD date; the cache worker's 48h grace uses mtime, so the
+            # default silently disabled grace and caused delete->redownload
+            # churn. Keep mtime = download time so grace works as designed.
+            "--no-mtime",
             "-o", dest_path,
             "--no-overwrites",
             url,
         ]
         logging.info("[YT] Downloading %s -> %s", url, dest_path)
-        # Duration-aware timeout: a 3.5 h concert at ~1.5 MB/s needs ~25 min,
-        # and the old flat 1200 s killed such downloads mid-flight (resume
-        # churn, repeated "Downloading" lines for the same id).
-        timeout_s = 1200
-        if expected_duration and expected_duration > 0:
-            timeout_s = int(max(1200, expected_duration * 12))
+        # Duration-aware: a 3.5 h concert at ~1.5 MB/s needs ~25 min; the
+        # old flat 1200 s killed such downloads mid-flight (resume churn).
         result = _run_ytdlp(args, timeout=timeout_s)
         if result.returncode == 0:
             if expected_duration and expected_duration > 0:
@@ -499,7 +503,7 @@ def _yt_download_once(url: str, dest_path: str, resolution: str, yt_id: str | No
             _record_yt_failure(yt_id or "")
             return False
     except subprocess.TimeoutExpired:
-        logging.error("[YT] Download timed out (20 min): %s", url)
+        logging.error("[YT] Download timed out (%ds): %s", timeout_s, url)
         _record_yt_failure(yt_id or "")
         return False
     except Exception as e:
