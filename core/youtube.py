@@ -364,6 +364,14 @@ def yt_get_section(url: str, start: float, end: float, dest_path: str,
     """
     fmt = "b[vcodec^=avc1][acodec!=none]/b[acodec!=none][ext=mp4]/b[acodec!=none]"
     try:
+        # yt-dlp SKIPS existing output files (rc=0, writes nothing): a stale
+        # seed at dest_path made seed-extension re-fetches silently return the
+        # PREVIOUS slice (replayed 63s on air, 2026-12-08). Unlink first.
+        try:
+            if os.path.isfile(dest_path):
+                os.remove(dest_path)
+        except OSError:
+            pass
         result = _run_ytdlp([
             "--no-playlist",
             "--download-sections", f"*{max(0.0, start):.1f}-{end:.1f}",
