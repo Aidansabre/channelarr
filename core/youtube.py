@@ -362,20 +362,12 @@ def yt_get_section(url: str, start: float, end: float, dest_path: str,
     seconds while the full download continues in parallel; ffmpeg primes
     the HLS window from it instead of waiting for gigabytes.
     """
-    # Seed quality matters: with seed-extension the viewer can watch the
-    # slice for minutes until the full download lands. Old muxed-only
-    # selector capped at 720p (usually 360p itag 18, ~300 kbps). Match the
-    # main download ladder: AV1/VP9 1080p sections are ~10 MB, still seconds.
-    fmt = ("bv[height<=1080][vcodec^=av01]+ba[ext=m4a]"
-           "/bv[height<=1080][vcodec^=vp09]+ba[ext=m4a]"
-           "/b[vcodec^=avc1][acodec!=none]"
-           "/b[acodec!=none][ext=mp4]/b[acodec!=none]")
+    fmt = "b[vcodec^=avc1][acodec!=none]/b[acodec!=none][ext=mp4]/b[acodec!=none]"
     try:
         result = _run_ytdlp([
             "--no-playlist",
             "--download-sections", f"*{max(0.0, start):.1f}-{end:.1f}",
             "-f", fmt,
-            "--merge-output-format", "mp4",
             "-o", dest_path,
             url,
         ], timeout=timeout)
